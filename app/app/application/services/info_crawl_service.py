@@ -1380,27 +1380,6 @@ async def retry_distribution(
     return record
 
 
-async def request_distribution_dispatch(
-    session: AsyncSession, *, distribution_id: uuid.UUID
-) -> DistributionRecord:
-    """Durably request delivery without treating immediate broker publish as truth."""
-    record = (
-        await session.execute(
-            select(DistributionRecord)
-            .where(DistributionRecord.id == distribution_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if record is None:
-        raise ValueError(f"distribution not found: {distribution_id}")
-    if record.status == "succeeded":
-        return record
-    await ensure_distribution_dispatch_outbox(session, distribution_id=record.id)
-    await session.commit()
-    await session.refresh(record)
-    return record
-
-
 async def index_document_version(
     session: AsyncSession, *, document_version_id: uuid.UUID
 ) -> dict:
