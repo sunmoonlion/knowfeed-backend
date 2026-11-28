@@ -120,3 +120,32 @@ async def test_index_document_version_skips_when_search_disabled(monkeypatch) ->
     assert result["skipped"] == 1
     assert result["failed"] == 0
     get_settings.cache_clear()
+
+
+async def test_missing_write_alias_never_creates_a_concrete_index(monkeypatch):
+    import httpx
+
+    from app.infrastructure.search.info_index import InfoSearchIndex
+
+    seen = []
+
+    def respond(request):
+        seen.append(
+            (request.method, request.url.path, request.url.params.get("require_alias"))
+        )
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        InfoSearchIndex,
+        "_client_kwargs",
+        lambda self: {"transport": httpx.MockTransport(respond)},
+    )
+    index = InfoSearchIndex("http://search", "docs-write", 1, True, require_alias=True)
+    with pytest.raises(httpx.HTTPStatusError):
+        await index.ensure_index()
+    with pytest.raises(httpx.HTTPStatusError):
+        await index.index_document(document_id="1", payload={})
+    assert seen == [
+        ("HEAD", "/_alias/docs-write", None),
+        ("PUT", "/docs-write/_doc/1", "true"),
+    ]

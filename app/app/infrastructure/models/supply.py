@@ -463,7 +463,7 @@ class SupplySubscriptionTake(Base):
     channel_doc_id: Mapped[str] = mapped_column(String(200), primary_key=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     entry: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    target: Mapped[str] = mapped_column(String(400), nullable=False)
+    target: Mapped[str] = mapped_column(Text, nullable=False)
     round_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

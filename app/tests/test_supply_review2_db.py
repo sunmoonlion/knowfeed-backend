@@ -539,3 +539,51 @@ async def test_19_fresh_skips_discoveries_before_the_subscription_started(db):
     )
     assert await s.repo.fresh(sub, [("cninfo", sub.targets()[0])]) == []
     assert await s.repo.prune_discoveries(s.w.clock.now + timedelta(days=1)) == 1
+
+
+async def test_long_url_targets_have_independent_cursors_and_discoveries(db):
+    s = Subs(db)
+    sub = await s.create()
+    prefix = "https://example.test/" + "x" * 400
+    first, second = prefix + "/a", prefix + "/b"
+    now = s.w.clock.now
+    for target in (first, second):
+        assert await s.repo.cursor("web", target) == {}
+        assert (
+            await s.repo.save_watch(
+                "web",
+                target,
+                [("shared-id", {"url": target}, now.date())],
+                {"url": target},
+                now,
+            )
+            == 1
+        )
+    for target in (first, second):
+        assert await s.repo.cursor("web", target) == {"url": target}
+        rows = await s.repo.fresh(sub, [("web", target)])
+        assert [(r[0], r[1]) for r in rows] == [(target, {"url": target})]
+
+
+@pytest.mark.parametrize(
+    ("hourly", "running", "reason"),
+    [(1, 5, "quota_search_rate"), (5, 1, "quota_open_searches")],
+)
+async def test_search_quota_is_atomic_per_owner(
+    db, monkeypatch, hourly, running, reason
+):
+    from app.application.supply import searches
+
+    s = Subs(db)
+    await _search_channel(s)
+    monkeypatch.setattr(searches, "SEARCHES_PER_HOUR", hourly)
+    monkeypatch.setattr(searches, "OPEN_SEARCHES", running)
+    results = await asyncio.gather(
+        *(s.searches.start("alice", f"topic {i}", (), 5) for i in range(4)),
+        return_exceptions=True,
+    )
+    failures = [r for r in results if isinstance(r, BaseException)]
+    assert len(failures) == 3
+    assert all(isinstance(r, SupplyError) and r.code == reason for r in failures)
+    assert await s.repo.open_searches("alice") == 1
+    assert (await s.searches.start("bob", "other", (), 5)).status == "searching"

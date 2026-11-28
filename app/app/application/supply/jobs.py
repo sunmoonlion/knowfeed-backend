@@ -577,12 +577,16 @@ class JobRunner:
             if mat_readings:
                 item_readings = set.intersection(*mat_readings)
             status = wanted_readings(item.readings, item_readings)
+            reason = None if status == "ready" else REASON_READINGS_INCOMPLETE
+            if receipt.get("failed_links"):
+                status = "partial"
+                reason = "linked_files_incomplete"
             await self.repo.settle_items(
                 [item.id],
                 status,
                 self.now(),
                 receipt=receipt,
-                reason=None if status == "ready" else REASON_READINGS_INCOMPLETE,
+                reason=reason,
             )
 
     def _web_entry(
@@ -625,21 +629,25 @@ class JobRunner:
         )
         parts = {item_id: [part] for item_id, part in got.items()}
         extra: dict[str, object] = {}
+        failed_links: dict[str, list[dict[str, str]]] = {
+            item.id: [] for item, _ in waiting
+        }
         if job.payload.get("follow_links") and is_html:
             files, rest = plugin.linked_files(content, final)
-            failed: list[dict[str, str]] = []
             for link, text in files:
                 try:
                     body, kind, final_link = await self._ask_channel(
                         channel, plugin.fetch_url(link, file=True)
                     )
                 except ChannelAbsent as exc:
-                    failed.append({"url": link, "reason": exc.reason})
+                    for failed in failed_links.values():
+                        failed.append({"url": link, "reason": exc.reason})
                     continue
                 except SupplyError as exc:
                     if exc.status == 429:
                         raise
-                    failed.append({"url": link, "reason": exc.code})
+                    for failed in failed_links.values():
+                        failed.append({"url": link, "reason": exc.code})
                     continue
                 link_name = (
                     filename_fn(final_link) or filename_fn(link)
@@ -655,12 +663,18 @@ class JobRunner:
                 more, _ = await self._deliver_content(
                     channel, linked, body, kind, None, waiting
                 )
-                for item_id, part in more.items():
-                    parts.setdefault(item_id, []).append(part)
+                for item_id, materials in parts.items():
+                    if item_id in more:
+                        materials.append(more[item_id])
+                    else:
+                        failed_links[item_id].append(
+                            {"url": link, "reason": REASON_UNEXPECTED_RESPONSE}
+                        )
             extra["not_taken"] = rest
-            if failed:
-                extra["failed_links"] = failed
-        await self._settle_delivered(waiting, readings, parts, extra)
+        for item, demand in waiting:
+            failures = failed_links[item.id]
+            receipt = extra | {"failed_links": failures} if failures else extra
+            await self._settle_delivered([(item, demand)], readings, parts, receipt)
         return "done"
 
     async def _deliver_one(
@@ -875,25 +889,22 @@ class JobRunner:
         )
         if not answered:
             raise SupplyError(502, "unexpected_response", "no collected materials")
-        by_ref = {
-            str(a.get("item_ref")): a for a in answered if a.get("item_ref") is not None
-        }
-        by_subject: dict[str, list[dict[str, Any]]] = {}
-        for a in answered:
-            subj = str(a.get("subject") or "")
-            by_subject.setdefault(subj, []).append(a)
+        by_ref: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for receipt in answered:
+            owner, ref = receipt.get("subject"), receipt.get("item_ref")
+            if isinstance(owner, str) and isinstance(ref, str):
+                by_ref.setdefault((owner, ref), []).append(receipt)
         materials: dict[str, dict[str, Any]] = {}
         for item, demand in waiting:
-            found = by_ref.get(item.basis_ref)
-            if found is None:
-                candidates_for_owner = by_subject.get(demand.owner) or []
-                if len(candidates_for_owner) == 1:
-                    found = candidates_for_owner[0]
+            matching = by_ref.get((demand.owner, item.basis_ref), [])
+            if len(matching) != 1:
+                continue
+            found = matching[0]
             if (
-                found is not None
-                and found.get("subject") == demand.owner
-                and found.get("material_id") is not None
-                and found.get("version_no") is not None
+                isinstance(found.get("material_id"), str)
+                and found["material_id"]
+                and type(found.get("version_no")) is int
+                and found["version_no"] > 0
             ):
                 materials[item.id] = found
 

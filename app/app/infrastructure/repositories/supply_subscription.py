@@ -8,10 +8,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import cast
 
 from sqlalchemy import and_, delete, func, or_, select, update
@@ -147,6 +148,14 @@ def _uuid(value: str) -> uuid.UUID | None:
         return uuid.UUID(value)
     except (ValueError, TypeError):
         return None
+
+
+def _watch_key(target: str) -> str:
+    # A 400-character legacy value may be a clipped URL. Start a new cursor
+    # for that boundary as well, without assigning old discoveries to either URL.
+    if len(target) < 400 and not target.startswith("watch-sha256:"):
+        return target
+    return "watch-sha256:" + hashlib.sha256(target.encode()).hexdigest()
 
 
 class SqlSubscriptionRepository:
@@ -387,7 +396,7 @@ class SqlSubscriptionRepository:
                     select(SupplyDiscovery)
                     .where(
                         SupplyDiscovery.channel_id == channel_id,
-                        SupplyDiscovery.target == target[:400],
+                        SupplyDiscovery.target == _watch_key(target),
                         SupplyDiscovery.channel_doc_id.not_in(taken),
                         # 订阅起始日之前的这条订阅永远不取：不从最老的扫起（二审第 19 条）
                         or_(
@@ -488,7 +497,7 @@ class SqlSubscriptionRepository:
                         channel_doc_id=doc_id[:200],
                         status=status,
                         entry=entry,
-                        target=target[:400],
+                        target=target,
                         round_id=uuid.UUID(round_.id),
                         at=at,
                     )
@@ -548,7 +557,7 @@ class SqlSubscriptionRepository:
 
     async def cursor(self, channel_id: str, target: str) -> dict[str, object]:
         async with self._sessions()() as session:
-            row = await session.get(SupplyWatchCursor, (channel_id, target[:400]))
+            row = await session.get(SupplyWatchCursor, (channel_id, _watch_key(target)))
             return dict(row.cursor) if row is not None else {}
 
     async def save_watch(
@@ -567,7 +576,7 @@ class SqlSubscriptionRepository:
                     insert(SupplyDiscovery)
                     .values(
                         channel_id=channel_id,
-                        target=target[:400],
+                        target=_watch_key(target),
                         channel_doc_id=doc_id[:200],
                         entry=entry,
                         disclosed_on=disclosed,
@@ -580,7 +589,7 @@ class SqlSubscriptionRepository:
                 insert(SupplyWatchCursor)
                 .values(
                     channel_id=channel_id,
-                    target=target[:400],
+                    target=_watch_key(target),
                     cursor=cursor,
                     checked_at=at,
                 )
@@ -607,12 +616,41 @@ class SqlSubscriptionRepository:
         search: Search,
         jobs: list[Job],
         candidates: list[dict[str, object]] | None = None,
+        *,
+        hourly_limit: int,
+        open_limit: int,
     ) -> None:
         """记一次搜索与它的作业；`candidates` 是复用的结果（短时间里同一渠道同一话题的）。"""
         reused = [
             {**c, "ref": f"k{n}"} for n, c in enumerate(candidates or [], start=1)
         ]
         async with self._sessions()() as session, session.begin():
+            if search.subscription_id is None:
+                await lock_quota(session, f"search:{search.owner}")
+                since = search.created_at - timedelta(hours=1)
+                hourly, running = (
+                    await session.execute(
+                        select(
+                            func.count().filter(SupplySearch.created_at >= since),
+                            func.count().filter(SupplySearch.status == "searching"),
+                        ).where(
+                            SupplySearch.owner_subject == search.owner,
+                            SupplySearch.subscription_id.is_(None),
+                            or_(
+                                SupplySearch.created_at >= since,
+                                SupplySearch.status == "searching",
+                            ),
+                        )
+                    )
+                ).one()
+                if hourly >= hourly_limit:
+                    raise SupplyError(
+                        429, "quota_search_rate", "too many searches this hour"
+                    )
+                if running >= open_limit:
+                    raise SupplyError(
+                        429, "quota_open_searches", "too many searches running"
+                    )
             session.add(
                 SupplySearch(
                     id=uuid.UUID(search.id),
@@ -633,21 +671,6 @@ class SqlSubscriptionRepository:
             await session.flush()
             for job in jobs:
                 await _job_for(session, job)
-
-    async def count_searches(self, owner: str, since: datetime) -> int:
-        async with self._sessions()() as session:
-            return int(
-                await session.scalar(
-                    select(func.count())
-                    .select_from(SupplySearch)
-                    .where(
-                        SupplySearch.owner_subject == owner,
-                        SupplySearch.subscription_id.is_(None),
-                        SupplySearch.created_at >= since,
-                    )
-                )
-                or 0
-            )
 
     async def open_searches(self, owner: str) -> int:
         async with self._sessions()() as session:

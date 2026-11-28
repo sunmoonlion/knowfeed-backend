@@ -734,17 +734,21 @@ class Settings(BaseSettings):
         )
 
     @property
-    def elasticsearch_write_target(self) -> str:
+    def elasticsearch_write_alias(self) -> str | None:
         if not self.elasticsearch_aliases:
-            return self.elasticsearch_index
+            return None
         try:
             aliases = json.loads(self.elasticsearch_aliases)
         except json.JSONDecodeError:
-            return self.elasticsearch_index
-        information = aliases.get("information")
+            return None
+        information = aliases.get("information") if isinstance(aliases, dict) else None
         if isinstance(information, dict) and information.get("write"):
             return str(information["write"])
-        return self.elasticsearch_index
+        return None
+
+    @property
+    def elasticsearch_write_target(self) -> str:
+        return self.elasticsearch_write_alias or self.elasticsearch_index
 
     model_config = SettingsConfigDict(
         env_file=".env",

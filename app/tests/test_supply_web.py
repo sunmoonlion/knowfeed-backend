@@ -522,7 +522,15 @@ async def test_knowbase_user_client_sends_the_user_token():
             return httpx.Response(404, json={"code": "subscription_not_found"})
         if request.url.path.endswith("/confirmations"):
             return httpx.Response(403, json={"code": "user_token_app_denied"})
-        return httpx.Response(200, json={"subscription_id": "s-1", "revision": 2})
+        return httpx.Response(
+            200,
+            json={
+                "subscription_id": "s-1",
+                "revision": 2,
+                "starts_on": "2026-01-01",
+                "ends_on": "2026-12-31",
+            },
+        )
 
     client = HttpKnowbaseUser(
         environ={"KNOWBASE_INTERNAL_URL": "https://knowbase.internal"},
@@ -572,7 +580,15 @@ async def test_knowbase_supply_checks_a_subscription_and_sends_a_collected_origi
         if "subscriptions" in request.url.path:
             if request.url.path.endswith("/revisions/1"):
                 return httpx.Response(404, json={"code": "subscription_not_found"})
-            return httpx.Response(200, json={"subscription_id": "s-1", "revision": 2})
+            return httpx.Response(
+                200,
+                json={
+                    "subscription_id": "s-1",
+                    "revision": 2,
+                    "starts_on": "2026-01-01",
+                    "ends_on": "2026-12-31",
+                },
+            )
         return httpx.Response(
             201, json={"material_id": "m-1", "version_no": 1, "created": True}
         )
@@ -763,3 +779,22 @@ async def test_the_crawler_stops_before_a_redirect_off_the_site():
         mp.undo()
     assert str(caught.value) == "crawl_redirect_off_site"
     assert sent == ["www.stats.gov.cn"]  # 别站那一跳没发
+
+
+def test_pdf_page_limit_never_returns_an_incomplete_reading(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import pdfplumber
+
+    from app.infrastructure.supply import adapters
+
+    page = SimpleNamespace(extract_text=lambda: "page", flush_cache=lambda: None)
+    document = SimpleNamespace(pages=[page, page])
+    monkeypatch.setattr(pdfplumber, "open", lambda stream: nullcontext(document))
+    monkeypatch.setattr(adapters, "MAX_PAGES", 2)
+    reader = adapters.PdfPlumberPages()
+    assert reader.text_pages(b"%PDF-fixture") == [(1, "page"), (2, "page")]
+    document.pages.append(page)
+    with pytest.raises(ValueError, match="2 pages"):
+        reader.text_pages(b"%PDF-fixture")

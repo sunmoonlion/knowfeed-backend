@@ -385,7 +385,8 @@ class SubscriptionService:
         """撤订阅：撤 knowbase 里的范围同意——各修订都撤（续订过的旧修订也撤，二审第 15
         条），不再生成新需求，它生成的在途项取消。"""
         sub = await self._own(owner, subscription_id)
-        if sub.status in ("cancelled",):
+        if sub.status == "cancelled":
+            await self.repo.end_items(sub, REASON_SUBSCRIPTION_ENDED, self.now())
             return sub
         if self.user is None:
             raise SupplyError(503, "knowbase_unconfigured", "knowbase is not set up")

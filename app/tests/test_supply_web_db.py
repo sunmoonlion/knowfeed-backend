@@ -620,3 +620,30 @@ async def test_review_14_the_directory_refresh_goes_through_the_cninfo_limiter(
     monkeypatch.setattr(bootstrap, "build_directory", lambda sessions: Directory())
     assert await bootstrap.build_directory_refresh() == 0
     assert isinstance(seen[0], LimitedHttp)
+
+
+async def test_a_missing_link_receipt_only_marks_its_beneficiary_partial(db):
+    w = WebWorld(db)
+    link = "https://www.stats.gov.cn/files/1.pdf"
+    w.http.pages = {
+        PAGE: html(f'<a href="{link}">附件</a>', PAGE),
+        link: Page(200, "application/pdf", PDF, link),
+    }
+    await w.approve_site(PAGE)
+    alice, items, _ = await w.submit_url(
+        "alice", PAGE, follow=True, readings=("original",)
+    )
+    bob, _, _ = await w.submit_url("bob", PAGE, follow=True, readings=("original",))
+    deliver = w.knowbase.deliver_collected
+
+    async def filtered(**kw):
+        rows = await deliver(**kw)
+        return [r for r in rows if kw["source_url"] != link or r["subject"] != "bob"]
+
+    w.knowbase.deliver_collected = filtered
+    assert await w.runner.run(await job_of(db, items[0].id)) == "done"
+    a = (await w.demands.get("knowbench", alice.id))[1][0]
+    b = (await w.demands.get("knowbench", bob.id))[1][0]
+    assert a.status == "ready" and len(a.receipt["materials"]) == 2
+    assert b.status == "partial" and len(b.receipt["materials"]) == 1
+    assert b.receipt["failed_links"] == [{"url": link, "reason": "unexpected_response"}]

@@ -82,18 +82,6 @@ class SearchService:
     ) -> Search:
         cleaned = check_search(topic, sites, wanted)
         now = self.now()
-        if subscription is None:
-            # 频率配额（0045 第 2.4 节）：按用户每小时几次、同时在找几个（拟值）
-            if await self.repo.count_searches(owner, now - timedelta(hours=1)) >= (
-                SEARCHES_PER_HOUR
-            ):
-                raise SupplyError(
-                    429, "quota_search_rate", "too many searches this hour"
-                )
-            if await self.repo.open_searches(owner) >= OPEN_SEARCHES:
-                raise SupplyError(
-                    429, "quota_open_searches", "too many searches running"
-                )
         channels = [c for c in await self.supply.channels() if _searchable(c)]
         if cleaned:
             channels = [
@@ -149,7 +137,13 @@ class SearchService:
             )
             for c in to_ask
         ]
-        await self.repo.add_search(search, jobs, reused)
+        await self.repo.add_search(
+            search,
+            jobs,
+            reused,
+            hourly_limit=SEARCHES_PER_HOUR,
+            open_limit=OPEN_SEARCHES,
+        )
         return await self.repo.get_search(search.id) or search
 
     async def get(self, owner: str, search_id: str) -> Search:

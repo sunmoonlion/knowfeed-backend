@@ -104,7 +104,7 @@ class HttpKnowbase:
         """订阅范围同意还在不在（knowbase `GET /service/subscriptions/{订阅}/revisions/{修订}`，
         关系 user-data-supply）：撤了回 None；因到期失效回 `{"status": "expired"}`（三审第 10 条）。"""
         try:
-            return await self._call(
+            receipt = await self._call(
                 "GET",
                 f"/service/subscriptions/{quote(subscription_id, safe='')}"
                 f"/revisions/{int(revision)}",
@@ -116,6 +116,21 @@ class HttpKnowbase:
             if exc.status == 404:
                 return None
             raise
+        try:
+            start = date.fromisoformat(receipt["starts_on"])
+            end = date.fromisoformat(receipt["ends_on"])
+            if (
+                receipt["subscription_id"] != subscription_id
+                or type(receipt["revision"]) is not int
+                or receipt["revision"] != revision
+                or end < start
+            ):
+                raise ValueError("mismatched subscription receipt")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SupplyError(
+                503, "knowbase_error", "invalid subscription receipt"
+            ) from exc
+        return receipt
 
     async def deliver_public(
         self,
