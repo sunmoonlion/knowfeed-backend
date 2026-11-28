@@ -128,10 +128,18 @@ class LimitedHttp:
         self._http = http
         self._limiter = limiter
         self._channel = channel
+        self._queried = False
 
     async def post_form(self, url: str, form: tuple[tuple[str, str], ...]) -> bytes:
-        await self._limiter.acquire(self._channel, fetch=False)
-        return await self._http.post_form(url, form)
+        # A multi-pass CNInfo query must keep its completed pages across a minute boundary.
+        await self._limiter.acquire(
+            self._channel,
+            fetch=False,
+            continuing_query=self._queried and self._channel.plugin == "cninfo",
+        )
+        result = await self._http.post_form(url, form)
+        self._queried = True
+        return result
 
     async def get(self, url: str) -> bytes:
         await self._limiter.acquire(self._channel, fetch=False)

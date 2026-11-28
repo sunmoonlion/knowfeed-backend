@@ -72,8 +72,13 @@ class ChannelLimiter:
         self.sleep = sleep
         self.inline_wait = inline_wait
 
-    async def acquire(self, channel: Channel, *, fetch: bool) -> None:
+    async def acquire(
+        self, channel: Channel, *, fetch: bool, continuing_query: bool = False
+    ) -> None:
         """要一个问渠道的名额；`fetch` 是这次要取回一份（算日上限）。"""
+        query_deadline = (
+            self.now() + timedelta(seconds=60) if continuing_query else None
+        )
         while True:
             now = self.now()
             later = await self.repo.take(
@@ -87,7 +92,11 @@ class ChannelLimiter:
             if later is None:
                 return
             wait = (later - now).total_seconds()
-            if wait > self.inline_wait:
+            if query_deadline is not None:
+                defer = later > query_deadline or later >= next_day(now)
+            else:
+                defer = wait > self.inline_wait
+            if defer:
                 reason = (
                     "channel_daily_cap" if later >= next_day(now) else "rate_limited"
                 )
