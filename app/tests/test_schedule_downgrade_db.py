@@ -133,7 +133,8 @@ async def test_0022_downgrade_settles_url_watch_and_search_work(at_0022):
     [(restored_key,)] = await _all(
         engine, "SELECT key FROM supply_demand_item WHERE id = :i", i=item
     )
-    assert restored_key["doc_type"] == "webpage" and restored_key["subject"]
+    assert restored_key["doc_type"] == "webpage" and restored_key["subject"] is None
+    assert restored_key["source_url"] == "https://www.stats.gov.cn/a"
 
 
 @pytest_asyncio.fixture
@@ -272,6 +273,27 @@ async def test_legacy_delivery_with_same_key_keeps_both_messages():
                 )
             ).one()
             assert actual == (2, 2)
+            await c.execute(
+                text("""
+                INSERT INTO inbox_message(consumer,message_id)
+                SELECT topic,id FROM outbox_message WHERE topic='info.crawl.v1'
+            """)
+            )
+            fix = next((ROOT / "alembic/versions").glob("*0025_delivery_topics.py"))
+            await c.run_sync(_run, [fix])
+            rows = (
+                await c.execute(
+                    text("""
+                SELECT m.topic, i.message_id IS NOT NULL FROM outbox_message m
+                LEFT JOIN inbox_message i ON i.consumer=m.topic AND i.message_id=m.id
+            """)
+                )
+            ).all()
+            assert set(rows) == {
+                ("knowfeed.crawl.v1", True),
+                ("knowfeed.index.v1", False),
+            }
+
     finally:
         async with engine.begin() as c:
             await c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))

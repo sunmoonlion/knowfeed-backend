@@ -331,17 +331,10 @@ def downgrade() -> None:
     op.execute(
         """
         UPDATE supply_demand_item
-        SET key = jsonb_build_object(
-            'subject',
-            CASE
-                WHEN coalesce(prefill->>'subject', '') ~ '^[0-9]{6}\\.(SH|SZ|BJ)$'
-                THEN prefill->>'subject'
-                ELSE '000001.SZ'
-            END,
-            'doc_type', coalesce(nullif(prefill->>'doc_type', ''), 'webpage'),
-            'period_start', null,
-            'period_end', null
-        )
+        SET key = coalesce(prefill, '{}'::jsonb) || key || jsonb_build_object(
+            'subject', coalesce(nullif(key->>'subject', ''), nullif(prefill->>'subject', '')),
+            'doc_type', coalesce(nullif(key->>'doc_type', ''), nullif(prefill->>'doc_type', ''), 'webpage')
+        ) || CASE WHEN url IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('source_url', url) END
         WHERE url IS NOT NULL OR NOT (key ? 'subject' AND key ? 'doc_type')
         """
     )
