@@ -63,12 +63,12 @@ def normalize(label: str) -> str:
     return _PUNCTUATION.sub("", text).replace("所有者", "股东")
 
 
-def catalog_names(statement: str) -> dict[str, str]:
+def catalog_names(statement: str, *, include_per_share: bool = False) -> dict[str, str]:
     """归一化之后的科目名 → 字段。只收以元计的字段。"""
     names = {
         normalize(display): name
         for name, _, display, unit in STATEMENT_FIELDS[statement]
-        if unit == YUAN
+        if unit == YUAN or (include_per_share and unit == "元/股")
     }
     fields = {name for name, _, _, _ in STATEMENT_FIELDS[statement]}
     names.update({k: v for k, v in ALIASES.get(statement, {}).items() if v in fields})
@@ -86,13 +86,15 @@ def match(names: dict[str, str], label: str) -> str | None:
     return None
 
 
-def resolve(statement: str, rows: Sequence[ExtractedRow]) -> Resolution:
+def resolve(
+    statement: str, rows: Sequence[ExtractedRow], *, include_per_share: bool = False
+) -> Resolution:
     """科目名折成两三行时，数字印在其中一行上：把相邻的、没有数字的行拼上再认。
 
     先试拼接，再试单独这一行：「归属于母公司股东的／净利润」的第二行单独也对得上
     「净利润」，先试单行会把它认错。一行没有数字的文字只能借给一个科目。
     """
-    names = catalog_names(statement)
+    names = catalog_names(statement, include_per_share=include_per_share)
     found: dict[str, ResolvedLine | None] = {}
     unmatched: list[str] = []
     used: set[int] = set()

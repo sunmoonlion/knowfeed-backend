@@ -64,5 +64,5 @@ class SecurityDirectory:
         """worker 里跑：取整份列表，整份换掉。取不到就不动库里的。"""
         entries = await source.securities()
         if not entries:
-            return 0
+            raise RuntimeError("security_directory_source_empty")
         return await self.repo.replace(entries, self.now())

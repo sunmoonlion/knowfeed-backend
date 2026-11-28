@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, timedelta
 
+import pytest
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 from test_supply_catalog_db import REG
@@ -432,3 +433,42 @@ async def test_a_topic_subscription_searches_each_round_and_picks_under_its_cons
     assert len([c for c in s.user.calls if c[0] == "confirm"]) == before
     assert (demand.proposer, demand.confirmation_id) == ("subscription", sub.consent)
     assert items[0].url == "https://www.stats.gov.cn/r/1.html"
+
+
+async def test_cancel_retries_cleanup_without_revoking_again(db, monkeypatch):
+    s = Subs(db)
+    sub = await s.create()
+    original = s.repo.end_items
+    attempts = 0
+
+    async def end_items(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("cleanup interrupted")
+        return await original(*args)
+
+    monkeypatch.setattr(s.repo, "end_items", end_items)
+    with pytest.raises(RuntimeError, match="cleanup interrupted"):
+        await s.service.cancel("user-token", "alice", sub.id)
+    assert (await s.repo.get(sub.id)).status == "cancelled"
+    assert (await s.service.cancel("user-token", "alice", sub.id)).status == "cancelled"
+    assert attempts == 2 and s.user.calls.count(("unsubscribe", sub.id, 1)) == 1
+
+
+async def test_candidate_cache_honors_requested_count_and_subdomain(db):
+    world = Subs(db)
+    await _search_channel(world)
+    initial = await world.searches.start("alice", "工业", (), 1)
+    await world.run_all()
+    assert len((await world.searches.get("alice", initial.id)).candidates) == 1
+    larger = await world.searches.start("alice", "工业", (), 2)
+    assert larger.status == "searching"
+    await world.run_all()
+    assert len((await world.searches.get("alice", larger.id)).candidates) == 2
+    child = ("reports.www.stats.gov.cn",)
+    scoped = await world.searches.start("alice", "工业", child, 2)
+    await world.run_all()
+    assert not (await world.searches.get("alice", scoped.id)).candidates
+    cached = await world.searches.start("alice", "工业", child, 2)
+    assert cached.status == "ready" and not cached.candidates

@@ -101,6 +101,9 @@ async def test_a_user_submits_sees_cancels_and_retries_own_demands(db):
         json={**body, "idempotency_key": "idem-web-0002", "deadline": None},
     )
     assert missing.status_code == 422
+    assert (
+        await client.get("/api/web/v1/supply/demands?offset=1&limit=1")
+    ).json() == []
     listed = await client.get("/api/web/v1/supply/demands")
     assert [d["demand_id"] for d in listed.json()] == [demand["demand_id"]]
     # 别人看不到
@@ -246,3 +249,34 @@ async def test_the_user_token_needs_the_knowbase_audience(monkeypatch):
     with pytest.raises(ServiceUnavailableError) as caught:
         await middleware.get_web_knowbase_token(None, "session")  # type: ignore[arg-type]
     assert caught.value.code == "knowbase_unconfigured"
+
+
+async def test_demand_rejects_a_deadline_without_timezone():
+    from pydantic import ValidationError
+
+    from app.interfaces.http.web.supply import RetryIn
+
+    with pytest.raises(ValidationError) as error:
+        RetryIn(deadline="2026-11-26T16:00:00", idempotency_key="retry-once")
+    assert error.value.errors()[0]["type"] == "timezone_aware"
+
+
+def test_fact_request_cannot_drop_a_url_or_its_options():
+    from pydantic import ValidationError
+
+    from app.interfaces.http.internal.supply import DemandItemModel
+
+    baseline = {
+        "confirmation_item": "c1",
+        "key": {
+            "kind": "facts",
+            "period_end": "2025-12-31",
+            "subject": "600519.SH",
+            "codes": ["IS.REVENUE"],
+        },
+        "readings": ["table"],
+    }
+    assert DemandItemModel.model_validate(baseline).key
+    for extra in ({"url": "https://example.test/report"}, {"follow_links": True}):
+        with pytest.raises(ValidationError):
+            DemandItemModel.model_validate(baseline | extra)

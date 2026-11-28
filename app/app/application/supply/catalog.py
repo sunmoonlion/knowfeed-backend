@@ -239,9 +239,25 @@ class ChannelCatalog:
         )
         detail: dict[str, object] = {**diff, "_needs_review": needs_review}
         await self.repo.save_channel(
-            changed, self._event(channel_id, "update", actor, reason, detail)
+            changed,
+            self._event(channel_id, "update", actor, reason, detail),
+            expected=current,
         )
         return changed
+
+    async def approval_problem(
+        self, channel_id: str, trial: Trial | None
+    ) -> SupplyError | None:
+        if trial is None or trial.status != "ok":
+            return SupplyError(
+                409, "trial_required", "run a successful trial before approving"
+            )
+        changed_at = await self.repo.registration_changed_at(channel_id)
+        if changed_at is not None and trial.created_at < changed_at:
+            return SupplyError(
+                409, "trial_outdated", "the registration changed after the trial"
+            )
+        return None
 
     async def review(
         self,
@@ -261,15 +277,9 @@ class ChannelCatalog:
         _need_reason(reason)
         if decision == "approve":
             trial = await self.repo.latest_trial(channel_id)
-            if trial is None or trial.status != "ok":
-                raise SupplyError(
-                    409, "trial_required", "run a successful trial before approving"
-                )
-            changed_at = await self.repo.registration_changed_at(channel_id)
-            if changed_at is not None and trial.created_at < changed_at:
-                raise SupplyError(
-                    409, "trial_outdated", "the registration changed after the trial"
-                )
+            problem = await self.approval_problem(channel_id, trial)
+            if problem:
+                raise problem
             chosen = license or current.license
             if chosen not in ("self", "via_expert", "sale"):
                 raise refused("license_invalid", "license is self/via_expert/sale")
@@ -320,6 +330,7 @@ class ChannelCatalog:
                     reason,
                     {"license": chosen, "zone": area, "trial_id": trial.id},
                 ),
+                expected=current,
                 requeue=True,
                 release_waiting_site=changed.status != "disabled",
             )
@@ -340,6 +351,7 @@ class ChannelCatalog:
         await self.repo.save_channel(
             changed,
             self._event(channel_id, "reject", actor, reason),
+            expected=current,
             withdraw=withdraw,
         )
         return changed
@@ -364,35 +376,21 @@ class ChannelCatalog:
         await self.repo.save_channel(
             changed,
             self._event(channel_id, action, actor, reason),
+            expected=current,
             withdraw=REASON_CHANNEL_DISABLED if target == "disabled" else None,
             requeue=target == "active",
         )
         return changed
 
-    async def reorder(self, channel_ids: list[str], *, actor: str) -> list[Channel]:
-        """排先后：给出的顺序就是切合时试的顺序（官方在前、许可宽的在前，由审核的人定）。
-        没列到的排在后面，各自的相对顺序不变。"""
-        current = await self.repo.channels()
-        known = {c.id for c in current}
-        unknown = [i for i in channel_ids if i not in known]
-        if unknown or len(set(channel_ids)) != len(channel_ids):
-            raise refused("order_invalid", "list each existing channel once")
-        rest = [c.id for c in current if c.id not in channel_ids]
-        order = [*channel_ids, *rest]
-        priorities = {cid: (n + 1) * 10 for n, cid in enumerate(order)}
-        events = [
-            self._event(
-                c.id,
-                "reorder",
-                actor,
-                None,
-                {"from": c.priority, "to": priorities[c.id]},
-            )
-            for c in current
-            if c.priority != priorities[c.id]
-        ]
-        await self.repo.reorder(priorities, events, self.now())
-        return await self.repo.channels()
+    async def reorder(
+        self,
+        channel_ids: list[str],
+        *,
+        actor: str,
+        neighbor: str | None = None,
+        after: bool = False,
+    ) -> list[Channel]:
+        return await self.repo.reorder(channel_ids, neighbor, after, actor, self.now())
 
     async def request_trial(
         self,
@@ -522,14 +520,14 @@ class TrialRunner:
         trial = await self.repo.start_trial(trial_id, self.now())
         if trial is None:
             return "skipped"
-        channel = await self.repo.get_channel(trial.channel_id)
-        catalog = self.plugins(channel) if channel else None
-        if catalog is None:
-            await self.repo.finish_trial(
-                trial_id, self.now(), status="failed", error="plugin_unavailable"
-            )
-            return "failed"
         try:
+            channel = await self.repo.get_channel(trial.channel_id)
+            catalog = self.plugins(channel) if channel else None
+            if catalog is None:
+                await self.repo.finish_trial(
+                    trial_id, self.now(), status="failed", error="plugin_unavailable"
+                )
+                return "failed"
             listed, fetched = await self._sample(channel, catalog, trial.key)  # type: ignore[arg-type]
             if fetched is None:
                 await self.repo.finish_trial(

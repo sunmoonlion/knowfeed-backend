@@ -4,17 +4,21 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import cast
 
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.domain.supply.catalog import ChannelEvent, Trial, on_site, url_job
+from app.domain.supply.catalog import (
+    ChannelEvent,
+    Trial,
+    on_site,
+    ordered_channels,
+    url_job,
+)
 from app.domain.supply.models import (
     GAP_KINDS,
     REASON_CONDITIONS_UNMET,
@@ -164,6 +168,7 @@ class SqlCatalogRepository:
         channel: Channel,
         event: ChannelEvent,
         *,
+        expected: Channel,
         withdraw: str | None = None,
         requeue: bool = False,
         release: list[tuple[str, Job | None]] | None = None,
@@ -171,7 +176,13 @@ class SqlCatalogRepository:
     ) -> None:
         try:
             async with self._sessions()() as session, session.begin():
-                await session.get(SupplyChannel, channel.id, with_for_update=True)
+                locked = await session.get(
+                    SupplyChannel, channel.id, with_for_update=True
+                )
+                if locked is None or _channel(locked) != expected:
+                    raise SupplyError(
+                        409, "channel_changed", "reload the channel before saving"
+                    )
                 await session.execute(
                     update(SupplyChannel)
                     .where(SupplyChannel.id == channel.id)
@@ -237,20 +248,39 @@ class SqlCatalogRepository:
             ) from None
 
     async def reorder(
-        self, priorities: dict[str, int], events: list[ChannelEvent], at: datetime
-    ) -> None:
+        self,
+        channel_ids: list[str],
+        neighbor: str | None,
+        after: bool,
+        actor: str,
+        at: datetime,
+    ) -> list[Channel]:
         async with self._sessions()() as session, session.begin():
-            for channel_id, priority in priorities.items():
-                await session.execute(
-                    update(SupplyChannel)
-                    .where(
-                        SupplyChannel.id == channel_id,
-                        SupplyChannel.priority != priority,
-                    )
-                    .values(priority=priority, updated_at=at)
+            rows = list(
+                await session.scalars(
+                    select(SupplyChannel).order_by(SupplyChannel.id).with_for_update()
                 )
-            for event in events:
-                session.add(_event_row(event))
+            )
+            by_id = {r.id: r for r in rows}
+            current = [r.id for r in sorted(rows, key=lambda r: (r.priority, r.id))]
+            order = ordered_channels(current, channel_ids, neighbor, after)
+            for priority_index, cid in enumerate(order, start=1):
+                row = by_id[cid]
+                priority = priority_index * 10
+                if row.priority != priority:
+                    session.add(
+                        SupplyChannelEvent(
+                            id=uuid.uuid4(),
+                            channel_id=cid,
+                            action="reorder",
+                            actor=actor[:255],
+                            detail={"from": row.priority, "to": priority},
+                            at=at,
+                        )
+                    )
+                    row.priority = priority
+                    row.updated_at = at
+            return [_channel(by_id[cid]) for cid in order]
 
     async def events(self, channel_id: str, *, limit: int) -> list[ChannelEvent]:
         async with self._sessions()() as session:
@@ -592,7 +622,7 @@ class SqlCatalogRepository:
             }
 
     async def jobs(
-        self, *, channel_id: str | None, status: str | None, limit: int
+        self, *, channel_id: str | None, status: str | None, limit: int, offset: int = 0
     ) -> list[dict[str, object]]:
         waiting = (
             select(SupplyDemandItem.job_id, func.count().label("waiting"))
@@ -603,7 +633,8 @@ class SqlCatalogRepository:
         query = (
             select(SupplyJob, func.coalesce(waiting.c.waiting, 0))
             .outerjoin(waiting, waiting.c.job_id == SupplyJob.id)
-            .order_by(SupplyJob.created_at.desc())
+            .order_by(SupplyJob.created_at.desc(), SupplyJob.id.desc())
+            .offset(offset)
             .limit(limit)
         )
         if channel_id:
@@ -614,7 +645,7 @@ class SqlCatalogRepository:
             rows = await session.execute(query)
             return [_job_row(job, int(items)) for job, items in rows.all()]
 
-    async def job(self, job_id: str) -> dict[str, object] | None:
+    async def job(self, job_id: str, at: datetime) -> dict[str, object] | None:
         try:
             key = uuid.UUID(job_id)
         except ValueError:
@@ -635,11 +666,19 @@ class SqlCatalogRepository:
                 .where(SupplyAttempt.job_id == key)
                 .order_by(SupplyAttempt.started_at)
             )
+            history = list(attempts.scalars())
+            channel_status = (
+                channel.status
+                if channel
+                else ("active" if job.channel_id == PROCESS_QUEUE else "disabled")
+            )
             return {
                 **_job_row(job, int(items or 0)),
-                "channel_status": channel.status
-                if channel
-                else ("active" if job.channel_id == PROCESS_QUEUE else "disabled"),
+                "channel_status": channel_status,
+                "can_requeue": channel_status == "active"
+                and _can_requeue(
+                    job, [a for a in history if a.finished_at is None], at
+                ),
                 "attempt_list": [
                     {
                         "started_at": a.started_at,
@@ -647,7 +686,7 @@ class SqlCatalogRepository:
                         "outcome": a.outcome,
                         "reason": a.reason,
                     }
-                    for a in attempts.scalars()
+                    for a in history
                 ],
             }
 
@@ -670,17 +709,14 @@ class SqlCatalogRepository:
                     )
                 ).scalars()
             )
-            if row.status == "running":
-                # 在跑的只有卡住了才重排（二审第 6 条）：一次尝试超过时限，或排出去很久还
-                # 没开始跑；不然会让两个 worker 同时跑同一个作业
-                stuck = (
-                    all(a.started_at < at - ATTEMPT_LIMIT for a in open_attempts)
-                    if open_attempts
-                    else row.dispatched_at is None
-                    or row.dispatched_at < at - LOST_AFTER
+            if row.channel_id != PROCESS_QUEUE:
+                channel = await session.get(
+                    SupplyChannel, row.channel_id, with_for_update=True
                 )
-                if not stuck:
+                if channel is None or channel.status != "active":
                     return False
+            if not _can_requeue(row, open_attempts, at):
+                return False
             touched = False
             for attempt in open_attempts:
                 attempt.finished_at = at
@@ -711,7 +747,9 @@ class SqlCatalogRepository:
             rows = await session.execute(
                 select(SupplyOriginal.id, SupplyOriginal.object_key)
                 .where(
-                    SupplyOriginal.purge_after <= now,
+                    or_(
+                        SupplyOriginal.purge_after <= now, SupplyOriginal.purge_pending
+                    ),
                     SupplyOriginal.purged_at.is_(None),
                 )
                 .order_by(SupplyOriginal.purge_after)
@@ -719,19 +757,39 @@ class SqlCatalogRepository:
             )
             return [(str(i), key) for i, key in rows.all()]
 
-    async def mark_purged(self, original_id: str, at: datetime) -> bool:
-        """只在仍到期、没删过时记；这期间又交付了一次（留存从头算）的不记。"""
+    async def purge_if_due(
+        self, original_id: str, at: datetime, delete: Callable[[str], Awaitable[None]]
+    ) -> bool:
+        key = uuid.UUID(original_id)
         async with self._sessions()() as session, session.begin():
-            result = await session.execute(
-                update(SupplyOriginal)
-                .where(
-                    SupplyOriginal.id == uuid.UUID(original_id),
-                    SupplyOriginal.purged_at.is_(None),
-                    SupplyOriginal.purge_after <= at,
-                )
-                .values(purged_at=at)
-            )
-            return bool(cast(CursorResult, result).rowcount)
+            row = await session.get(SupplyOriginal, key, with_for_update=True)
+            if row is None or row.purged_at is not None:
+                return False
+            if not row.purge_pending and (
+                row.purge_after is None or row.purge_after > at
+            ):
+                return False
+            row.purge_pending = True
+        # Persist the intent before deleting bytes. A new fetch clears it only after
+        # restoring the bytes under the same row lock, including after a worker crash.
+        async with self._sessions()() as session, session.begin():
+            row = await session.get(SupplyOriginal, key, with_for_update=True)
+            if row is None or not row.purge_pending:
+                return False
+            await delete(row.object_key)
+            row.purge_pending = False
+            row.purged_at = at
+            return True
+
+
+def _can_requeue(
+    job: SupplyJob, open_attempts: list[SupplyAttempt], at: datetime
+) -> bool:
+    if job.status != "running":
+        return job.status in ("queued", "waiting")
+    if open_attempts:
+        return all(a.started_at < at - ATTEMPT_LIMIT for a in open_attempts)
+    return job.dispatched_at is None or job.dispatched_at < at - LOST_AFTER
 
 
 def _job_row(job: SupplyJob, waiting_items: int) -> dict[str, object]:

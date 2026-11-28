@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
@@ -36,21 +36,32 @@ class SupplyRepository(Protocol):
     async def item(self, item_id: str) -> tuple[DemandItem, Demand] | None: ...
 
     async def claim_submission(
-        self, owner: str, key: str, digest: str, at: datetime
+        self, owner: str, key: str, digest: str, at: datetime, lease: str
     ) -> dict[str, object] | None: ...
 
     async def save_submission_progress(
-        self, owner: str, key: str, progress: dict[str, object]
+        self, owner: str, key: str, progress: dict[str, object], lease: str
     ) -> None: ...
 
     async def finish_submission(
-        self, owner: str, key: str, demand_id: str | None, result: dict[str, object]
+        self,
+        owner: str,
+        key: str,
+        demand_id: str | None,
+        result: dict[str, object],
+        lease: str,
     ) -> None: ...
 
-    async def drop_submission(self, owner: str, key: str) -> None: ...
+    async def drop_submission(
+        self, owner: str, key: str, lease: str, *, keep_progress: bool = False
+    ) -> None: ...
+
+    async def claim_search_pick(
+        self, owner: str, key: str, lease: str, search_id: str, at: datetime
+    ) -> bool: ...
 
     async def demands_of(
-        self, owner: str, limit: int
+        self, owner: str, limit: int, offset: int = 0
     ) -> list[tuple[Demand, list[DemandItem]]]: ...
 
     async def expire_deadlines(self, now: datetime) -> int: ...
@@ -154,10 +165,11 @@ class SupplyRepository(Protocol):
         """A fetched response, even if downstream delivery has not succeeded."""
         ...
 
-    async def find_original(self, sha256: str) -> Original | None: ...
-
-    async def save_original(
-        self, original: Original, meta: dict[str, object]
+    async def keep_original(
+        self,
+        original: Original,
+        meta: dict[str, object],
+        write: Callable[[str], Awaitable[None]],
     ) -> Original: ...
 
     async def mark_delivered(
@@ -167,17 +179,13 @@ class SupplyRepository(Protocol):
         purge_after: datetime,
         deliveries: Sequence[OriginalDelivery] | None = None,
         *,
+        restore: Callable[[str], Awaitable[None]],
         channel_id: str | None = None,
         channel_doc_id: str | None = None,
         zone: str = "disclosure",
     ) -> None: ...
 
     async def cancel_items(self, demand_id: str, at: datetime, reason: str) -> int: ...
-
-    async def revive_original(self, original_id: str, purge_after: datetime) -> None:
-        """内容删过的原件又取回来了（重新取到同一份）：内容已重新放回，清掉删除记录，
-        到期时间先按取到时算（交付成了再从交付时算）。"""
-        ...
 
 
 class ScheduleRepository(Protocol):
@@ -225,6 +233,7 @@ class CatalogRepository(Protocol):
         channel: Channel,
         event: ChannelEvent,
         *,
+        expected: Channel,
         withdraw: str | None = None,
         requeue: bool = False,
         release: list[tuple[str, Job | None]] | None = None,
@@ -240,8 +249,13 @@ class CatalogRepository(Protocol):
         ...
 
     async def reorder(
-        self, priorities: dict[str, int], events: list[ChannelEvent], at: datetime
-    ) -> None: ...
+        self,
+        channel_ids: list[str],
+        neighbor: str | None,
+        after: bool,
+        actor: str,
+        at: datetime,
+    ) -> list[Channel]: ...
 
     async def events(self, channel_id: str, *, limit: int) -> list[ChannelEvent]: ...
 
@@ -291,10 +305,10 @@ class MonitorRepository(Protocol):
     async def queue(self, since: datetime) -> dict[str, object]: ...
 
     async def jobs(
-        self, *, channel_id: str | None, status: str | None, limit: int
+        self, *, channel_id: str | None, status: str | None, limit: int, offset: int = 0
     ) -> list[dict[str, object]]: ...
 
-    async def job(self, job_id: str) -> dict[str, object] | None: ...
+    async def job(self, job_id: str, at: datetime) -> dict[str, object] | None: ...
 
     async def requeue(self, job_id: str, actor: str, at: datetime) -> bool:
         """回能不能重排：在跑的只有卡住了（超过尝试时限、或投递丢了）才重排。"""
@@ -306,7 +320,9 @@ class RetentionRepository(Protocol):
         """到期、内容还没删的原件：（编号，对象键）。"""
         ...
 
-    async def mark_purged(self, original_id: str, at: datetime) -> bool: ...
+    async def purge_if_due(
+        self, original_id: str, at: datetime, delete: Callable[[str], Awaitable[None]]
+    ) -> bool: ...
 
 
 class StatusSender(Protocol):

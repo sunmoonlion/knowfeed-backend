@@ -242,8 +242,10 @@ async def test_6_only_the_worker_holding_the_dispatch_token_runs_the_job(db):
     assert attempt is not None
     assert await w.runner.run(job, token) == "skipped"
     # 手动重排只对卡住的在跑生效
+    assert not (await w.desk.monitor.job(job))["can_requeue"]
     await refused(w.desk.monitor.requeue(job, actor="op"), 409, "job_still_running")
     w.clock.now += timedelta(hours=3)
+    assert (await w.desk.monitor.job(job))["can_requeue"]
     assert (await w.desk.monitor.requeue(job, actor="op"))["status"] == "queued"
     assert (
         await sql(db, "SELECT dispatch_token FROM supply_job WHERE id = :j", j=job)
@@ -359,7 +361,7 @@ KNOWBASE_SCHEMAS = (
 
 def test_11_confirm_items_match_the_knowbase_confirm_contract():
     """我们发的确认条目与 knowbase `ConfirmIn` 对得上（并列检出 knowbase-app 时核源码）：
-    条目的栏位都在 `ConfirmItemIn` 里（`follow_links` 是 knowbase 这次要加的），整体是
+    条目的栏位都在 `ConfirmItemIn` 里，整体是
     kind、items、supply；回包有 confirmation_id、items[].item_id、branches[]。"""
     sent = [
         confirm_item(DemandItemIn(KEY, ("original", "pages"), "c1")),
@@ -367,6 +369,11 @@ def test_11_confirm_items_match_the_knowbase_confirm_contract():
             DemandItemIn(None, ("original",), "c1", url=PAGE, prefill={"title": "公报"})
         ),
     ]
+    sent.append(
+        confirm_item(
+            DemandItemIn(None, ("original",), "c1", url=PAGE, follow_links=True)
+        )
+    )
     if not KNOWBASE_SCHEMAS.exists():
         pytest.skip("knowbase-app is not checked out next to knowfeed-app")
     source = KNOWBASE_SCHEMAS.read_text(encoding="utf-8")
@@ -375,7 +382,7 @@ def test_11_confirm_items_match_the_knowbase_confirm_contract():
         block = source.split(f"class {name}(BaseModel):", 1)[1].split("\nclass ", 1)[0]
         return set(re.findall(r"^    (\w+):", block, re.MULTILINE)) - {"model_config"}
 
-    allowed = fields("ConfirmItemIn") | {"follow_links"}  # knowbase 这次加
+    allowed = fields("ConfirmItemIn")
     for item in sent:
         assert set(item) <= allowed, set(item) - allowed
     assert {"kind", "items", "supply"} <= fields("ConfirmIn")
@@ -534,3 +541,51 @@ async def test_19_fresh_skips_discoveries_before_the_subscription_started(db):
     )
     assert await s.repo.fresh(sub, [("cninfo", sub.targets()[0])]) == []
     assert await s.repo.prune_discoveries(s.w.clock.now + timedelta(days=1)) == 1
+
+
+async def test_long_url_targets_have_independent_cursors_and_discoveries(db):
+    s = Subs(db)
+    sub = await s.create()
+    prefix = "https://example.test/" + "x" * 400
+    first, second = prefix + "/a", prefix + "/b"
+    now = s.w.clock.now
+    for target in (first, second):
+        assert await s.repo.cursor("web", target) == {}
+        assert (
+            await s.repo.save_watch(
+                "web",
+                target,
+                [("shared-id", {"url": target}, now.date())],
+                {"url": target},
+                now,
+            )
+            == 1
+        )
+    for target in (first, second):
+        assert await s.repo.cursor("web", target) == {"url": target}
+        rows = await s.repo.fresh(sub, [("web", target)])
+        assert [(r[0], r[1]) for r in rows] == [(target, {"url": target})]
+
+
+@pytest.mark.parametrize(
+    ("hourly", "running", "reason"),
+    [(1, 5, "quota_search_rate"), (5, 1, "quota_open_searches")],
+)
+async def test_search_quota_is_atomic_per_owner(
+    db, monkeypatch, hourly, running, reason
+):
+    from app.application.supply import searches
+
+    s = Subs(db)
+    await _search_channel(s)
+    monkeypatch.setattr(searches, "SEARCHES_PER_HOUR", hourly)
+    monkeypatch.setattr(searches, "OPEN_SEARCHES", running)
+    results = await asyncio.gather(
+        *(s.searches.start("alice", f"topic {i}", (), 5) for i in range(4)),
+        return_exceptions=True,
+    )
+    failures = [r for r in results if isinstance(r, BaseException)]
+    assert len(failures) == 3
+    assert all(isinstance(r, SupplyError) and r.code == reason for r in failures)
+    assert await s.repo.open_searches("alice") == 1
+    assert (await s.searches.start("bob", "other", (), 5)).status == "searching"

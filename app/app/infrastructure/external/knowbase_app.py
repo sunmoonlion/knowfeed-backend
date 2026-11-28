@@ -2,15 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
-from functools import lru_cache
-from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-import httpx
-
 from app.infrastructure.security import OidcProviderClient
-from core.config import Settings, get_settings
+from core.config import Settings
 
 
 class KnowbaseAppNotConfiguredError(RuntimeError):
@@ -79,50 +74,3 @@ class ServiceTokenProvider:
             self._access_token = access_token
             self._expires_at = time.time() + float(expires_in)
             return access_token
-
-
-@dataclass
-class KnowbaseAppClient:
-    ingest_url: str | None
-    token_provider: ServiceTokenProvider | None
-    timeout_seconds: float
-
-    @property
-    def enabled(self) -> bool:
-        return bool(self.ingest_url and self.token_provider)
-
-    async def ingest_document(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if not self.ingest_url or not self.token_provider:
-            raise KnowbaseAppNotConfiguredError(
-                "Knowledge service client credentials or ingest URL are not configured"
-            )
-        token = await self.token_provider.get_token()
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-            response = await client.post(
-                self.ingest_url,
-                json=payload,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/json",
-                },
-            )
-            response.raise_for_status()
-            try:
-                body: Any = response.json()
-            except ValueError:
-                body = response.text
-            return {"status_code": response.status_code, "body": body}
-
-
-@lru_cache(maxsize=1)
-def get_knowbase_app_client() -> KnowbaseAppClient:
-    settings = get_settings()
-    return KnowbaseAppClient(
-        ingest_url=settings.knowbase_app_ingest_url,
-        token_provider=(
-            ServiceTokenProvider(settings)
-            if settings.knowbase_app_ingest_enabled
-            else None
-        ),
-        timeout_seconds=settings.knowbase_app_timeout_seconds,
-    )

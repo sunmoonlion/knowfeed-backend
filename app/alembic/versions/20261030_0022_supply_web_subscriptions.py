@@ -270,29 +270,34 @@ def upgrade() -> None:
             name="uq_supply_original_delivery",
         ),
     )
-    op.execute(
-        """
+    # A missing channel or an older delivery for the same document has no active
+    # ownership slot. Keep its original receipt separately for a lossless rollback.
+    op.execute("""CREATE TABLE IF NOT EXISTS migration_0022_original_receipt (
+            original_id uuid PRIMARY KEY REFERENCES supply_original(id) ON DELETE CASCADE,
+            material_id varchar(64) NOT NULL, version_no integer, readings jsonb
+        )""")
+    op.execute("""
         INSERT INTO supply_original_delivery (
             id, original_id, channel_id, channel_doc_id, zone, owner_subject,
             knowbase_material_id, knowbase_version_no, readings, delivered_at
         )
-        SELECT gen_random_uuid(), o.id, o.channel_id, o.channel_doc_id,
-            coalesce(c.zone, 'disclosure'),
-            CASE
-                WHEN coalesce(c.zone, 'disclosure') = 'disclosure'
-                THEN 'public:disclosure'
-                ELSE 'legacy'
-            END,
-            o.knowbase_material_id,
-            coalesce(o.knowbase_version_no, 1),
+        SELECT DISTINCT ON (o.channel_id, o.channel_doc_id)
+            gen_random_uuid(), o.id, o.channel_id, o.channel_doc_id, c.zone,
+            CASE WHEN c.zone = 'disclosure' THEN 'public:disclosure' ELSE 'legacy' END,
+            o.knowbase_material_id, o.knowbase_version_no,
             coalesce(o.meta->'readings', '["original"]'::jsonb),
             coalesce(o.delivered_at, o.fetched_at)
-        FROM supply_original o
-        LEFT JOIN supply_channel c ON c.id = o.channel_id
-        WHERE o.knowbase_material_id IS NOT NULL
-        ON CONFLICT (channel_id, channel_doc_id, zone, owner_subject) DO NOTHING
-        """
-    )
+        FROM supply_original o JOIN supply_channel c ON c.id=o.channel_id
+        WHERE o.knowbase_material_id IS NOT NULL AND o.knowbase_version_no IS NOT NULL
+        ORDER BY o.channel_id, o.channel_doc_id, coalesce(o.delivered_at,o.fetched_at) DESC,
+            o.knowbase_version_no DESC, o.id DESC
+    """)
+    op.execute("""
+        INSERT INTO migration_0022_original_receipt(original_id, material_id, version_no, readings)
+        SELECT o.id, o.knowbase_material_id, o.knowbase_version_no, o.meta->'readings'
+        FROM supply_original o WHERE o.knowbase_material_id IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM supply_original_delivery d WHERE d.original_id=o.id)
+    """)
     op.execute("UPDATE supply_original SET meta = meta - 'readings'")
     op.drop_column("supply_original", "knowbase_version_no")
     op.drop_column("supply_original", "knowbase_material_id")
@@ -331,17 +336,10 @@ def downgrade() -> None:
     op.execute(
         """
         UPDATE supply_demand_item
-        SET key = jsonb_build_object(
-            'subject',
-            CASE
-                WHEN coalesce(prefill->>'subject', '') ~ '^[0-9]{6}\\.(SH|SZ|BJ)$'
-                THEN prefill->>'subject'
-                ELSE '000001.SZ'
-            END,
-            'doc_type', coalesce(nullif(prefill->>'doc_type', ''), 'webpage'),
-            'period_start', null,
-            'period_end', null
-        )
+        SET key = coalesce(prefill, '{}'::jsonb) || key || jsonb_build_object(
+            'subject', coalesce(nullif(key->>'subject', ''), nullif(prefill->>'subject', '')),
+            'doc_type', coalesce(nullif(key->>'doc_type', ''), nullif(prefill->>'doc_type', ''), 'webpage')
+        ) || CASE WHEN url IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('source_url', url) END
         WHERE url IS NOT NULL OR NOT (key ? 'subject' AND key ? 'doc_type')
         """
     )
@@ -354,9 +352,22 @@ def downgrade() -> None:
             knowbase_version_no = d.knowbase_version_no,
             meta = jsonb_set(o.meta, '{readings}', d.readings)
         FROM supply_original_delivery d
-        WHERE d.original_id = o.id AND d.zone = 'disclosure'
+        WHERE d.original_id = o.id AND (d.zone = 'disclosure' OR d.owner_subject = 'legacy')
         """
     )
+    # Schemas migrated by the initial version may have no quarantine table.
+    op.execute("""CREATE TABLE IF NOT EXISTS migration_0022_original_receipt (
+            original_id uuid PRIMARY KEY REFERENCES supply_original(id) ON DELETE CASCADE,
+            material_id varchar(64) NOT NULL, version_no integer, readings jsonb
+        )""")
+    op.execute("""
+        UPDATE supply_original o SET knowbase_material_id=r.material_id,
+            knowbase_version_no=r.version_no, meta=CASE WHEN r.readings IS NULL THEN o.meta
+            ELSE jsonb_set(o.meta, '{readings}', r.readings) END
+        FROM migration_0022_original_receipt r WHERE o.id=r.original_id
+          AND o.knowbase_material_id IS NULL
+    """)
+    op.drop_table("migration_0022_original_receipt")
     op.drop_table("supply_original_delivery")
     op.drop_table("supply_web_submission")
     op.drop_column("supply_demand_item", "declared_public")

@@ -15,11 +15,17 @@ def upgrade():
     op.execute("""
         INSERT INTO outbox_message(id,topic,aggregate_key,deduplication_key,payload,
             status,available_at,created_at,updated_at,published_at)
-        SELECT id,topic,aggregate_id::text,idempotency_key,payload,
+        SELECT id,topic,aggregate_id::text,
+            CASE WHEN count(*) OVER (PARTITION BY idempotency_key) > 1
+                   OR EXISTS (SELECT 1 FROM outbox_message m
+                              WHERE m.deduplication_key=d.idempotency_key AND m.id<>d.id)
+                 -- The source key is limited to 255 characters.
+                 THEN rpad('legacy:', 256, '-') || d.id::text
+                 ELSE idempotency_key END,payload,
             CASE WHEN state='completed' THEN 'published' ELSE 'pending' END,
             clock_timestamp(),created_at,clock_timestamp(),published_at
-        FROM delivery_outbox_message
-        ON CONFLICT DO NOTHING
+        FROM delivery_outbox_message d
+        ON CONFLICT (id) DO NOTHING
     """)
     op.execute("""
         INSERT INTO inbox_message(consumer,message_id)

@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import date, timedelta
 
 from app.application.ports.supply import Catalog
@@ -31,9 +33,19 @@ PERIOD_END: dict[str, tuple[int, int]] = {
 
 def found_id(entry: Entry) -> str:
     """见没见过按这个认：更正版（另一次公告）算新的。"""
+    key = entry.channel_doc_id
     if entry.announcement_id:
-        return f"{entry.channel_doc_id}#{entry.announcement_id}"[:200]
-    return entry.channel_doc_id[:200]
+        key += "#" + entry.announcement_id
+    if (
+        len(key) <= 200
+        and "#" not in entry.channel_doc_id
+        and not key.startswith("sha256:")
+    ):
+        return key
+    identity = json.dumps(
+        [entry.channel_doc_id, entry.announcement_id], ensure_ascii=False
+    )
+    return "sha256:" + hashlib.sha256(identity.encode()).hexdigest()
 
 
 def recent_periods(doc_type: str, today: date, count: int = 2) -> list[date]:

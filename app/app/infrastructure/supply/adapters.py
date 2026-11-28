@@ -240,7 +240,9 @@ class PdfPlumberPages:
             raise ValueError("not a readable PDF")
         out: list[tuple[int, str]] = []
         with pdfplumber.open(io.BytesIO(pdf)) as document:
-            for index, page in enumerate(document.pages[:MAX_PAGES]):
+            if len(document.pages) > MAX_PAGES:
+                raise ValueError(f"PDF exceeds the limit of {MAX_PAGES} pages")
+            for index, page in enumerate(document.pages):
                 out.append((index + 1, (page.extract_text() or "").strip()))
                 page.flush_cache()
         return out

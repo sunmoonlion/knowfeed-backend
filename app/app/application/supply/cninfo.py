@@ -44,7 +44,9 @@ _PERIODIC: dict[str, tuple[str, re.Pattern[str]]] = {
     "annual_report": (
         "category_ndbg_szsh",
         # 「年报报告」是发行人写错的标题，实际就是年度报告全文（旧采集器 2026-09-28 实测）
-        re.compile(r"(20\d{2})\s*年\s*(?:年度报告|年报报告)"),
+        re.compile(
+            r"(20\d{2})\s*(?:年?\s*年度报告|年\s*年报报告|Annual\s+Report\b)", re.I
+        ),
     ),
     "semiannual_report": (
         "category_bndbg_szsh",
@@ -290,6 +292,8 @@ class CninfoCatalog:
             passes: list[tuple[str, tuple[str, ...]]] = [
                 (c, ()) for c, t in _CATEGORY_TOPIC.items() if t in key.topics
             ]
+            if "results" in key.topics and "governance" not in key.topics:
+                passes.append(("category_gszl_szsh", ("业绩说明会",)))
             for topic in key.topics:
                 if topic in _SEARCH_WORDS:
                     passes.append(("", _SEARCH_WORDS[topic]))

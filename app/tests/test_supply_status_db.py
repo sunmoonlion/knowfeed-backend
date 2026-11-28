@@ -23,7 +23,6 @@ from app.infrastructure.external.app_supply_status import (
     StatusNotDelivered,
     status_relation,
 )
-from app.infrastructure.repositories.supply import SqlSupplyRepository
 from app.infrastructure.repositories.supply_catalog import SqlCatalogRepository
 from app.infrastructure.repositories.supply_status import STATUS_TOPIC
 from app.infrastructure.storage.object_storage import ObjectStorage
@@ -230,10 +229,11 @@ async def test_a_revived_original_is_not_purged_before_it_is_delivered_again(db)
     retention = OriginalRetention(repo, w.objects, clock=w.clock)
     w.clock.now += timedelta(days=31)
     assert await retention.purge_due() == 1
-    original = str(await sql(db, "SELECT id FROM supply_original"))
-    await SqlSupplyRepository(lambda: db).revive_original(
-        original, w.clock.now + timedelta(days=30)
-    )
+    from test_supply_db import FakeCatalog
+
+    catalog = FakeCatalog()
+    [entry] = await catalog.list(KEY)
+    await w.runner._keep(entry, *await catalog.fetch(entry))
     assert await sql(db, "SELECT purge_after FROM supply_original") == (
         w.clock.now + timedelta(days=30)
     )
@@ -329,3 +329,49 @@ def test_s3_deletes_every_version_of_that_key_only(monkeypatch):
         assert fake.closed
     finally:
         get_settings.cache_clear()
+
+
+async def test_renewal_after_listing_prevents_object_deletion(db):
+    w = World(db)
+    w.confirm("conf-1", "alice", KEY)
+    await w.submit()
+    await w.runner.run(str(await sql(db, "SELECT id FROM supply_job")))
+    w.clock.now += timedelta(days=31)
+    repo = SqlCatalogRepository(lambda: db)
+    [(original, key)] = await repo.due_originals(w.clock.now, 1)
+    content = w.objects.data[key]
+    await w.repo.mark_delivered(
+        original,
+        w.clock.now,
+        w.clock.now + timedelta(days=30),
+        restore=lambda key: w.objects.put(key, content, "application/pdf"),
+    )
+    assert not await repo.purge_if_due(original, w.clock.now, w.objects.delete)
+    assert w.objects.data[key] == content
+
+
+async def test_delivery_restores_bytes_after_an_interrupted_purge(db):
+    w = World(db)
+    w.confirm("conf-1", "alice", KEY)
+    await w.submit()
+    await w.runner.run(str(await sql(db, "SELECT id FROM supply_job")))
+    w.clock.now += timedelta(days=31)
+    repo = SqlCatalogRepository(lambda: db)
+    [(original, key)] = await repo.due_originals(w.clock.now, 1)
+    content = w.objects.data[key]
+
+    async def interrupted(path):
+        await w.objects.delete(path)
+        raise OSError("lost acknowledgement")
+
+    with pytest.raises(OSError):
+        await repo.purge_if_due(original, w.clock.now, interrupted)
+    assert key not in w.objects.data
+    await w.repo.mark_delivered(
+        original,
+        w.clock.now,
+        w.clock.now + timedelta(days=30),
+        restore=lambda key: w.objects.put(key, content, "application/pdf"),
+    )
+    assert w.objects.data[key] == content
+    assert await repo.due_originals(w.clock.now, 1) == []

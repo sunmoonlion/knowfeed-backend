@@ -344,7 +344,7 @@ async def list_document_version_artifacts(
     if document is None:
         raise HTTPException(status_code=404, detail="document not found")
     return await info_crawl_service.list_artifacts(
-        session, document_version_id=version_id
+        session, document_id=document_id, document_version_id=version_id
     )
 
 
@@ -413,41 +413,30 @@ async def update_distribution_status(
 
 
 @router.post(
-    "/admin/distributions/{distribution_id}/retry", response_model=DistributionRead
+    "/admin/distributions/{distribution_id}/retry", status_code=status.HTTP_410_GONE
 )
-async def retry_distribution(
-    distribution_id: uuid.UUID, session: AsyncSession = Depends(get_db_session)
-):
-    try:
-        record = await info_crawl_service.retry_distribution(
-            session, distribution_id=distribution_id
-        )
-        return record
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @router.post(
-    "/admin/distributions/{distribution_id}/dispatch",
-    response_model=DistributionRead,
-    status_code=status.HTTP_410_GONE,
+    "/admin/distributions/{distribution_id}/dispatch", status_code=status.HTTP_410_GONE
 )
-async def dispatch_distribution(
-    distribution_id: uuid.UUID, session: AsyncSession = Depends(get_db_session)
-):
-    # SDD 0045 第六节退旧线（F3）：分发调度已退役
+async def retired_distribution_action(distribution_id: uuid.UUID):
     raise HTTPException(
         status_code=status.HTTP_410_GONE,
-        detail="legacy distribution dispatch is retired; use supply pipeline instead",
+        detail="legacy distribution pipeline is retired; use supply pipeline instead",
     )
 
 
 @router.post("/admin/search-index/rebuild", response_model=SearchIndexRebuildRead)
 async def rebuild_search_index(
+    cursor: uuid.UUID | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
     session: AsyncSession = Depends(get_db_session),
 ):
-    return await info_crawl_service.rebuild_search_index(session, limit=limit)
+    try:
+        return await info_crawl_service.rebuild_search_index(
+            session, limit=limit, cursor=cursor
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.post(

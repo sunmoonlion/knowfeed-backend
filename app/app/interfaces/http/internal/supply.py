@@ -21,7 +21,7 @@ from datetime import date, datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from app.application.errors.exceptions import AppException
 from app.application.supply.demands import DemandService
@@ -38,7 +38,7 @@ from app.domain.supply.models import (
     refused,
     summarize,
 )
-from app.domain.supply.prematch import PrematchRequestV1, PrematchResponseV1
+from app.domain.supply.prematch import FactKeyIn, PrematchRequestV1, PrematchResponseV1
 from app.infrastructure.security.relation_auth import (
     ServiceCaller,
     require_supply_demand_service,
@@ -116,7 +116,7 @@ class DemandItemModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirmation_item: str = Field(min_length=1, max_length=16)
-    key: DescriptionKeyIn | None = None
+    key: DescriptionKeyIn | FactKeyIn | None = None
     url: str | None = Field(default=None, max_length=2000)
     follow_links: bool = False
     prefill: PrefillIn | None = None
@@ -125,6 +125,16 @@ class DemandItemModel(BaseModel):
     readings: list[Literal["original", "text", "pages", "table"]] = Field(
         min_length=1, max_length=4
     )
+
+    @model_validator(mode="after")
+    def check_target(self):
+        if (self.key is None) == (self.url is None):
+            raise ValueError("provide exactly one of key or url")
+        if self.url is None and (
+            self.follow_links or self.prefill is not None or self.declared_public
+        ):
+            raise ValueError("URL options require a URL target")
+        return self
 
 
 class DemandIn(BaseModel):
@@ -138,7 +148,7 @@ class DemandIn(BaseModel):
     task_ref: str | None = Field(default=None, max_length=255)
     confirmation_id: str = Field(min_length=1, max_length=64)
     idempotency_key: str = Field(min_length=8, max_length=128)
-    deadline: datetime | None = None
+    deadline: AwareDatetime | None = None
     note: str | None = Field(default=None, max_length=500)
     items: list[DemandItemModel] = Field(min_length=1, max_length=50)
 
@@ -208,6 +218,18 @@ async def _call(work):
 
 
 def item_in(i: DemandItemModel) -> DemandItemIn:
+    if isinstance(i.key, FactKeyIn):
+        try:
+            facts = DescriptionKey.from_dict(i.key.model_dump(mode="json"))
+        except ValueError as exc:
+            raise AppException(
+                code="key_invalid", status_code=422, msg=str(exc)
+            ) from None
+        return DemandItemIn(
+            key=facts,
+            readings=tuple(i.readings),
+            confirmation_item=i.confirmation_item,
+        )
     key = (
         DescriptionKey(
             i.key.subject,

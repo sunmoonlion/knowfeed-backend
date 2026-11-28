@@ -1,7 +1,7 @@
 from core.config import get_settings
 
 
-def test_database_url_uses_asyncpg_and_drops_sslmode(monkeypatch) -> None:
+def test_database_url_uses_asyncpg_and_preserves_ssl_policy(monkeypatch) -> None:
     monkeypatch.setenv(
         "DATABASE_URL",
         "postgresql://knowfeed:secret@postgresql:5432/info_admin?sslmode=disable&application_name=info",
@@ -11,7 +11,7 @@ def test_database_url_uses_asyncpg_and_drops_sslmode(monkeypatch) -> None:
     try:
         assert settings.database_url == (
             "postgresql+asyncpg://knowfeed:secret@postgresql:5432/"
-            "info_admin?application_name=info"
+            "info_admin?ssl=disable&application_name=info"
         )
     finally:
         get_settings.cache_clear()
@@ -26,7 +26,7 @@ def test_migration_database_url_uses_same_normalization(monkeypatch) -> None:
     settings = get_settings()
     try:
         assert settings.migration_database_url == (
-            "postgresql+asyncpg://migrator:secret@postgresql:5432/info_admin"
+            "postgresql+asyncpg://migrator:secret@postgresql:5432/info_admin?ssl=require"
         )
     finally:
         get_settings.cache_clear()

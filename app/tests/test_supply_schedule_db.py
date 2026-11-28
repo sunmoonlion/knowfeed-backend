@@ -769,3 +769,26 @@ async def test_dispatch_still_skips_a_used_up_positive_daily_cap(db):
     w.confirm("conf-a", "alice", KEY)
     await w.submit(owner="alice", confirmation="conf-a")
     assert await w.dispatch() == []
+
+
+async def test_user_after_two_hundred_older_jobs_gets_a_turn(db):
+    w = World(db)
+    await sql(
+        db,
+        """
+        INSERT INTO supply_job(id,kind,channel_id,dedup_key,payload,status,tier,attempts,created_at)
+        SELECT gen_random_uuid(),'process',:queue,'burst-'||n,
+               jsonb_build_object('owner', CASE WHEN n <= 201 THEN 'alice' ELSE 'bob' END),
+               'queued',1,0,CAST(:at AS timestamptz) + n * interval '1 second' FROM generate_series(1,202) AS n
+    """,
+        queue=PROCESS_QUEUE,
+        at=w.clock.now,
+    )
+    assert len(await w.schedule.dispatch(w.clock.now, process_slots=2)) == 2
+    assert (
+        await sql(
+            db,
+            "SELECT count(DISTINCT payload->>'owner') FROM supply_job WHERE status='running'",
+        )
+        == 2
+    )

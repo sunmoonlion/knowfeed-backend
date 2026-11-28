@@ -115,6 +115,13 @@ class CninfoIrmCatalog:
         data = payload.get("data") if isinstance(payload, dict) else None
         if (
             not isinstance(data, dict)
+            or str(data.get("stockCode") or "")
+            != entry.channel_doc_id.partition(":")[0]
+            or any(
+                str(data[key]) != question_id
+                for key in ("questionId", "indexId")
+                if key in data
+            )
             or not str(data.get("replyContent") or "").strip()
         ):
             raise SupplyError(502, "unexpected_response", "question detail")
@@ -137,7 +144,9 @@ class CninfoIrmCatalog:
         return None
 
     def _entry(self, code: str, row: object) -> Entry | None:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or (
+            row.get("stockCode") and str(row["stockCode"]) != code
+        ):
             return None
         question_id = str(row.get("indexId") or "")
         answer = str(row.get("attachedContent") or "").strip()

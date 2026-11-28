@@ -36,6 +36,22 @@ MAX_RATE_PER_MINUTE = 600
 MAX_DAILY_CAP = 100_000
 MAX_RUNNING = 10  # 同时最多跑几个作业的上限（出站是家庭宽带，不宜多开）
 
+
+def ordered_channels(
+    current: list[str], first: list[str], neighbor: str | None, after: bool
+) -> list[str]:
+    chosen = set(first)
+    if not chosen.issubset(current) or len(chosen) != len(first):
+        raise refused("order_invalid", "list each existing channel once")
+    rest = [channel for channel in current if channel not in chosen]
+    if neighbor is None:
+        return [*first, *rest]
+    if len(first) != 1 or neighbor not in rest:
+        raise refused("order_invalid", "choose two distinct existing channels")
+    index = rest.index(neighbor) + int(after)
+    return [*rest[:index], *first, *rest[index:]]
+
+
 StatusAction = Literal["pause", "resume", "disable", "enable"]
 # 在用、暂停、停用之间怎么走；停用后再启用要审过
 _STATUS_MOVES: dict[str, dict[str, str]] = {
@@ -237,14 +253,12 @@ def check_channel_id(channel_id: str) -> str:
 
 
 def site_channel_id(domain: str) -> str:
-    """待审网站自动建的渠道编号：site- 加域名（点换成连字符），过长的截断加摘要。"""
+    """待审网站自动建的渠道编号：域名简称加完整域名的摘要，区分点号和连字符。"""
     import hashlib  # noqa: PLC0415 - 只在这里用
 
     slug = "site-" + domain.replace(".", "-")
-    if len(slug) <= 40:
-        return slug
-    digest = hashlib.sha256(domain.encode()).hexdigest()[:8]
-    return slug[:31] + "-" + digest
+    digest = hashlib.sha256(domain.encode()).hexdigest()[:16]
+    return slug[:23] + "-" + digest
 
 
 TrialStatus = Literal["queued", "running", "ok", "failed"]

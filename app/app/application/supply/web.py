@@ -156,7 +156,9 @@ def _date(value: str | None) -> date | None:
     return None
 
 
-def feed_items(content: bytes) -> list[tuple[str, str, date | None]] | None:
+def feed_items(
+    content: bytes, base_url: str = ""
+) -> list[tuple[str, str, date | None]] | None:
     """RSS、Atom 的条目：（网址，标题，发布日期）；不是订阅源格式的回 None。
 
     Python 自带的 expat 挡实体膨胀（2.4.1 起），内容另有大小上限（取的时候限）。"""
@@ -170,16 +172,24 @@ def feed_items(content: bytes) -> list[tuple[str, str, date | None]] | None:
     except ET.ParseError:
         return None
     out: list[tuple[str, str, date | None]] = []
+    xml_base = "{http://www.w3.org/XML/1998/namespace}base"
+    bases = {root: urljoin(base_url, root.get(xml_base, ""))}
     for item in root.iter():
+        base = bases.pop(item)
+        for child in item:
+            bases[child] = urljoin(base, child.get(xml_base, ""))
         tag = item.tag
         if tag == "item" or tag.endswith("}item"):
-            link = (item.findtext("link") or "").strip()
+            node = item.find("{*}link")
+            link = (node.text or "").strip() if node is not None else ""
+            if link:
+                link = urljoin(bases[node], link)
             if not link:
-                guid = item.find("guid")
+                guid = item.find("{*}guid")
                 if guid is not None and (guid.text or "").startswith("http"):
                     link = (guid.text or "").strip()
-            title = (item.findtext("title") or "").strip()
-            when = item.findtext("pubDate") or item.findtext(
+            title = (item.findtext("{*}title") or "").strip()
+            when = item.findtext("{*}pubDate") or item.findtext(
                 "{http://purl.org/dc/elements/1.1/}date"
             )
             if link:
@@ -188,7 +198,7 @@ def feed_items(content: bytes) -> list[tuple[str, str, date | None]] | None:
             link = ""
             for node in item.findall(f"{_ATOM}link"):
                 if node.get("rel") in (None, "alternate") and node.get("href"):
-                    link = str(node.get("href")).strip()
+                    link = urljoin(bases[node], str(node.get("href")).strip())
                     break
             title = (item.findtext(f"{_ATOM}title") or "").strip()
             when = item.findtext(f"{_ATOM}published") or item.findtext(
@@ -346,7 +356,7 @@ class WebSite:
             site=self.channel.domain,
         )
         _check_status(page)
-        items = feed_items(page.content)
+        items = feed_items(page.content, page.final_url or source)
         if items is None:
             if not is_html(page.media_type):
                 raise SupplyError(502, "unexpected_response", "not a feed or page")
@@ -364,7 +374,7 @@ class WebSite:
             found = []
             for link, title, when in items:
                 try:
-                    absolute = normalize_url(urljoin(source, link))
+                    absolute = normalize_url(urljoin(page.final_url or source, link))
                     if not on_site(site_of(absolute), str(self.channel.domain)):
                         continue
                 except SupplyError:
@@ -378,6 +388,7 @@ class WebSite:
             entry = self._entry(url, title, when)
             if entry.channel_doc_id in seen:
                 continue
+            seen.add(entry.channel_doc_id)
             entries.append(entry)
         ids = [e.channel_doc_id for e in entries] + [
             s

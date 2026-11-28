@@ -69,8 +69,6 @@ def extract_statements(
     declared: str | None = None
     pages_read = 0
     for page in pages:
-        if len(done) == len(STATEMENTS) and current is None:
-            break
         pages_read += 1
         page_lines = [join_split_numbers(found) for found in lines_of(page.words)]
         above: str | None = None
@@ -119,6 +117,8 @@ def extract_statements(
                 elif current.unit is None:
                     current.unit = unit_in(raw)
             current.lines.append((page.page_number, line))
+        if len(done) == len(STATEMENTS) and current is None:
+            break
     if last_closes and current is not None and not current.in_header:
         done.add(current.statement)
     statements: dict[str, ExtractedStatement] = {}

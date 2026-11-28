@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -95,8 +96,9 @@ class MyDemands:
         if deadline is None:
             raise refused("deadline_required", "say when you need it by")
         digest = _digest(kind, items, deadline, note, conditions, retry_of)
+        lease = str(uuid.uuid4())
         prior = await self.repo.claim_submission(
-            owner, idempotency_key, digest, self.now()
+            owner, idempotency_key, digest, self.now(), lease
         )
         resumed_confirmation: dict[str, object] | None = None
         if prior is not None:
@@ -128,14 +130,23 @@ class MyDemands:
                 conditions=conditions,
                 retry_of=retry_of,
                 confirmed_holder=confirmed_holder,
+                lease=lease,
             )
         except Exception:
-            if "confirmed" not in confirmed_holder:
-                await self.repo.drop_submission(owner, idempotency_key)
+            await self.repo.drop_submission(
+                owner,
+                idempotency_key,
+                lease,
+                keep_progress="confirmed" in confirmed_holder,
+            )
             raise
         demand, _, _, ready = made
         await self.repo.finish_submission(
-            owner, idempotency_key, demand.id if demand else None, {"ready": ready}
+            owner,
+            idempotency_key,
+            demand.id if demand else None,
+            {"ready": ready},
+            lease,
         )
         return made
 
@@ -171,6 +182,7 @@ class MyDemands:
         idempotency_key: str,
         conditions: dict[str, object] | None,
         retry_of: dict[int, str] | None,
+        lease: str,
         confirmed_holder: dict[str, object] | None = None,
     ) -> tuple[Demand | None, list[DemandItem], bool, list[str]]:
         existing = (confirmed_holder or {}).get("confirmed")
@@ -190,7 +202,7 @@ class MyDemands:
             if confirmed_holder is not None:
                 confirmed_holder["confirmed"] = confirmation
             await self.repo.save_submission_progress(
-                owner, idempotency_key, {"confirmed": confirmation}
+                owner, idempotency_key, {"confirmed": confirmation}, lease
             )
         ids = [str(i.get("item_id")) for i in confirmation.get("items") or []]
         if len(ids) != len(items):
@@ -262,8 +274,12 @@ class MyDemands:
             retry_of={0: item.id},
         )
 
-    async def list(self, owner: str) -> list[tuple[Demand, list[DemandItem]]]:
-        return await self.repo.demands_of(owner, MAX_LISTED)
+    async def list(
+        self, owner: str, limit: int = MAX_LISTED, offset: int = 0
+    ) -> list[tuple[Demand, list[DemandItem]]]:
+        return await self.repo.demands_of(
+            owner, max(1, min(MAX_LISTED, limit)), max(0, offset)
+        )
 
 
 def _digest(

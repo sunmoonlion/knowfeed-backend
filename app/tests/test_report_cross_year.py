@@ -125,6 +125,14 @@ def test_reports_in_different_units_are_compared_in_yuan():
     }
 
 
+@pytest.mark.parametrize("earlier,later", [("1.25", "9.25"), ("0.50", "8.50")])
+def test_eps_differences_are_visible_on_a_statement_in_ten_thousands(earlier, later):
+    first = statement([("基本每股收益（元/股）", earlier, None)], unit="万元")
+    second = statement([("基本每股收益", None, later)], unit="百万元")
+    [row] = cross_check(first, second, fiscal_year=2025).items
+    assert row.verdict == DIFFERENT
+
+
 def test_per_share_figures_are_not_multiplied_by_the_unit():
     """比亚迪 2021 年以元列示、2022 年以千元列示，每股收益两年都是元每股。"""
     earlier = statement([("基本每股收益", "1.06", None)], unit="元")

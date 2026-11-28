@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
 
 class SourceCreate(BaseModel):
@@ -48,6 +48,15 @@ class CollectorCreate(BaseModel):
     collector_type: str = "rss"
     source_id: uuid.UUID | None = None
     config: dict = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_playwright_switch(self):
+        if (
+            self.collector_type == "playwright"
+            and type(self.config.get("enabled", False)) is not bool
+        ):
+            raise ValueError("playwright enabled must be a boolean")
+        return self
 
 
 class CollectorRead(BaseModel):
@@ -216,6 +225,7 @@ class DistributionRead(BaseModel):
 
 
 class SearchIndexRebuildRead(BaseModel):
+    next_cursor: uuid.UUID | None = None
     enabled: bool
     index_name: str
     index_created: bool = False

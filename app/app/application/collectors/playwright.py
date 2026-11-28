@@ -8,7 +8,7 @@ class PlaywrightCollectorAdapter:
     collector_type = "playwright"
 
     async def discover(self, *, url: str, config: dict) -> list[CollectedLink]:
-        if not config.get("enabled", False):
+        if config.get("enabled") is not True:
             raise ValueError("playwright collector must be explicitly enabled")
         links = parse_external_links(
             config=config,

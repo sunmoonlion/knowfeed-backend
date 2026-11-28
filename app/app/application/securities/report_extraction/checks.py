@@ -113,7 +113,7 @@ def check_unit(
     verdicts = {
         name: magnitude(ours[name] * statement.factor, reference)
         for name, reference in reference_in_yuan.items()
-        if name in ours
+        if name in ours and (ours[name] != 0 or reference != 0)
     }
     if not verdicts:
         return "no_reference", verdicts

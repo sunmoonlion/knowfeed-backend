@@ -326,6 +326,9 @@ class SupplyOriginal(Base):
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     purge_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    purge_pending: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), nullable=False
+    )
 
     __table_args__ = (
         Index(
@@ -340,6 +343,10 @@ class SupplyOriginalDelivery(Base):
     """原文交付记录（0022 起，三审第 1 条）：按（渠道，文档编号，区，归属）单记，不跨区共用。"""
 
     __tablename__ = "supply_original_delivery"
+
+    source_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     original_id: Mapped[uuid.UUID] = mapped_column(
@@ -463,7 +470,7 @@ class SupplySubscriptionTake(Base):
     channel_doc_id: Mapped[str] = mapped_column(String(200), primary_key=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     entry: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    target: Mapped[str] = mapped_column(String(400), nullable=False)
+    target: Mapped[str] = mapped_column(Text, nullable=False)
     round_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -537,6 +544,7 @@ class SupplyWebSubmission(Base):
     owner_subject: Mapped[str] = mapped_column(String(255), primary_key=True)
     idempotency_key: Mapped[str] = mapped_column(String(128), primary_key=True)
     digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    lease: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     demand_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     result: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(

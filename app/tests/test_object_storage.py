@@ -108,8 +108,35 @@ def test_local_get_bytes_cannot_leave_the_storage_root(
         storage = _local(tmp_path / "root", monkeypatch)
         (tmp_path / "root").mkdir()
         (tmp_path / "secret.txt").write_bytes(b"outside")
-        for key in ("../../secret.txt", "../secret.txt", "/etc/hostname"):
-            with pytest.raises((RuntimeError, OSError)):
+        for key in ("../../secret.txt", "../secret.txt", str(tmp_path / "secret.txt")):
+            with pytest.raises(RuntimeError, match="stored_object_key_invalid"):
                 storage.get_bytes(object_key=key)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_local_overwrite_removes_stale_metadata(tmp_path, monkeypatch):
+    try:
+        storage = _local(tmp_path, monkeypatch)
+        fields = {"object_key": "sample.txt", "content_type": "text/plain"}
+        storage.put_bytes(**fields, data=b"first", metadata={"source": "first"})
+        sidecar = tmp_path / storage.bucket / "sample.txt.metadata.json"
+        assert sidecar.is_file()
+        storage.put_bytes(**fields, data=b"second")
+        assert not sidecar.exists()
+        assert storage.get_bytes(object_key="sample.txt") == b"second"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_unknown_storage_backend_is_rejected(monkeypatch):
+    import pytest
+    from pydantic import ValidationError
+
+    monkeypatch.setenv("STORAGE_BACKEND", "unconfigured")
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(ValidationError, match="STORAGE_BACKEND"):
+            get_settings()
     finally:
         get_settings.cache_clear()

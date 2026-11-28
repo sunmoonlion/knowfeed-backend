@@ -46,6 +46,20 @@ class PrematchKeyV1(BaseModel):
     source_query: dict[str, object] | None = None
 
 
+class FactKeyIn(BaseModel):
+    """要哪些数的一条（knowbase 的 FactKey，SDD 0051）：只说要什么，渠道与取法由 knowfeed 定。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["facts"]
+    subject: str = Field(min_length=1, max_length=64)
+    period_end: date
+    codes: list[str] = Field(min_length=1, max_length=30)
+    consolidation: Literal["consolidated", "parent"] = "consolidated"
+    duration: Literal["year", "half", "quarter", "ytd", "instant"] = "year"
+    disclosure: Literal["first", "latest"] = "first"
+
+
 class PrematchItemV1(BaseModel):
     """问的一项：一条描述，或一个网址（给网址的需求）。两样给且只给一样。"""
 
@@ -54,7 +68,7 @@ class PrematchItemV1(BaseModel):
     ref: str = Field(
         min_length=1, max_length=64, description="调用方自己的编号，原样带回"
     )
-    key: PrematchKeyV1 | None = None
+    key: PrematchKeyV1 | FactKeyIn | None = None
     url: str | None = Field(default=None, max_length=2000)
     readings: list[ReadingV1] = Field(
         default_factory=lambda: ["original"], max_length=4

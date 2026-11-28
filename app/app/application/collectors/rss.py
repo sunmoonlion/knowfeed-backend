@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from xml.etree import ElementTree
 
-from app.application.collectors.base import CollectedLink
+from app.application.collectors.base import CollectedLink, parse_published_at
 from app.application.ports.crawl import CrawlFetch
 from core.config import get_settings
 
@@ -35,22 +33,24 @@ def parse_feed(xml_text: str) -> list[CollectedLink]:
     root = ElementTree.fromstring(xml_text)
     if _strip_ns(root.tag) == "feed":
         return _parse_atom(root)
-    return _parse_rss(root)
+    if _strip_ns(root.tag) in ("rss", "RDF"):
+        return _parse_rss(root)
+    raise ValueError("unsupported feed format")
 
 
 def _parse_rss(root: ElementTree.Element) -> list[CollectedLink]:
     links: list[CollectedLink] = []
-    for item in root.findall(".//item"):
-        url = _text(item, "link")
+    for item in root.findall(".//{*}item"):
+        url = _child_text(item, "link")
         if not url:
             continue
         links.append(
             CollectedLink(
                 url=url,
-                title=_text(item, "title"),
-                published_at=_parse_date(_text(item, "pubDate")),
-                summary=_text(item, "description"),
-                metadata={"guid": _text(item, "guid") or ""},
+                title=_child_text(item, "title"),
+                published_at=parse_published_at(_child_text(item, "pubDate")),
+                summary=_child_text(item, "description"),
+                metadata={"guid": _child_text(item, "guid") or ""},
             )
         )
     return links
@@ -66,7 +66,7 @@ def _parse_atom(root: ElementTree.Element) -> list[CollectedLink]:
             CollectedLink(
                 url=url,
                 title=_child_text(entry, "title"),
-                published_at=_parse_date(
+                published_at=parse_published_at(
                     _child_text(entry, "updated") or _child_text(entry, "published")
                 ),
                 summary=_child_text(entry, "summary"),
@@ -74,11 +74,6 @@ def _parse_atom(root: ElementTree.Element) -> list[CollectedLink]:
             )
         )
     return links
-
-
-def _text(parent: ElementTree.Element, name: str) -> str | None:
-    node = parent.find(name)
-    return _clean(node.text) if node is not None else None
 
 
 def _children(
@@ -103,19 +98,6 @@ def _atom_link(entry: ElementTree.Element) -> str | None:
             return href
         fallback = fallback or href
     return fallback
-
-
-def _parse_date(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _strip_ns(tag: str) -> str:

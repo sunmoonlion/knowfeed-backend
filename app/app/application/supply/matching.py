@@ -33,7 +33,6 @@ from app.domain.supply.models import (
     DescriptionKey,
     SupplyError,
     check_subject,
-    query_json,
 )
 from app.domain.supply.prematch import (
     CandidateV1,
@@ -105,20 +104,15 @@ class PreMatch:
     ) -> PrematchAnswerV1:
         assert item.key is not None
         try:
-            if item.key.source_query is None:
-                check_subject(item.key.subject or "", item.key.doc_type)
+            key = DescriptionKey.from_dict(item.key.model_dump(mode="json"))
+            if key.source_query is None:
+                check_subject(key.subject or "", key.doc_type)
         except SupplyError as exc:
             return PrematchAnswerV1(ref=item.ref, status="unavailable", reason=exc.code)
-        key = DescriptionKey(
-            item.key.subject,
-            item.key.doc_type,
-            item.key.period_start,
-            item.key.period_end,
-            edition=item.key.edition,
-            topics=tuple(item.key.topics),
-            industry=item.key.industry,
-            source_query=query_json(item.key.source_query),
-        )
+        except ValueError:
+            return PrematchAnswerV1(
+                ref=item.ref, status="unavailable", reason="key_invalid"
+            )
         covering, allowed = candidates(channels, key, conditions)
         if not covering:
             return PrematchAnswerV1(

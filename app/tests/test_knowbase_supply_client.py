@@ -220,3 +220,23 @@ async def test_the_reader_reads_content_by_grant_and_releases_it():
     with pytest.raises(SupplyError) as caught:
         await reader.content("g-0", "m-0", 1)
     assert (caught.value.status, caught.value.code) == (404, "grant_not_found")
+
+
+@pytest.mark.parametrize(
+    "bad", [[], {}, {"revision": True}, {"subscription_id": "wrong"}, {"ends_on": ""}]
+)
+async def test_subscription_read_requires_the_requested_consent(bad):
+    valid = {
+        "subscription_id": "sub-1",
+        "revision": 1,
+        "starts_on": "2026-01-01",
+        "ends_on": "2026-12-01",
+    }
+    body = valid | bad if isinstance(bad, dict) and bad else bad
+    kb, _ = client(lambda r: httpx.Response(200, json=body))
+    with pytest.raises(SupplyError) as error:
+        await kb.check_subscription("sub-1", 1, "owner")
+    assert error.value.status == 503
+
+    kb, _ = client(lambda r: httpx.Response(200, json=valid))
+    assert await kb.check_subscription("sub-1", 1, "owner") == valid

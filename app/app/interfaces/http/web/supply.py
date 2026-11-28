@@ -19,7 +19,7 @@ from datetime import date, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.application.errors.exceptions import AppException
 from app.application.supply.demands import DemandService
@@ -27,7 +27,7 @@ from app.application.supply.directory import MAX_RESULTS, SecurityDirectory
 from app.application.supply.matching import PreMatch
 from app.application.supply.mine import MyDemands
 from app.application.supply.searches import SearchService
-from app.application.supply.subscriptions import SubscriptionService
+from app.application.supply.subscriptions import SubscriptionService, today_of
 from app.domain.security import Principal
 from app.domain.supply.models import (
     MAX_LINKED,
@@ -39,7 +39,6 @@ from app.domain.supply.models import (
     summarize,
 )
 from app.domain.supply.prematch import PrematchRequestV1, PrematchResponseV1
-from app.domain.supply.quota import BEIJING
 from app.domain.supply.subscription import (
     MAX_CANDIDATES,
     MAX_EVERY_HOURS,
@@ -228,7 +227,7 @@ class MyDemandIn(BaseModel):
     kind: Literal["description", "url"]
     items: list[ItemIn] = Field(min_length=1, max_length=50)
     readings: list[Reading] = Field(min_length=1, max_length=4)
-    deadline: datetime
+    deadline: AwareDatetime
     note: str | None = Field(default=None, max_length=500)
     idempotency_key: str = Field(min_length=8, max_length=128)
     conditions: ConditionsIn | None = None
@@ -355,8 +354,16 @@ async def submit(
 
 
 @router.get("/demands", response_model=list[DemandRead])
-async def my_demands(user: WebUser, service: MyDemands = Depends(get_my_demands)):
-    return [_demand(d, items) for d, items in await service.list(user.subject)]
+async def my_demands(
+    user: WebUser,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    service: MyDemands = Depends(get_my_demands),
+):
+    return [
+        _demand(d, items)
+        for d, items in await service.list(user.subject, limit, offset)
+    ]
 
 
 @router.get("/demands/{demand_id}", response_model=DemandRead)
@@ -383,7 +390,7 @@ async def cancel(
 class RetryIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    deadline: datetime
+    deadline: AwareDatetime
     idempotency_key: str = Field(min_length=8, max_length=128)
 
 
@@ -475,7 +482,7 @@ class SubscriptionDetailRead(BaseModel):
     rounds: list[RoundRead]
 
 
-def _subscription(s: Subscription) -> SubscriptionRead:
+def _subscription(today: date, s: Subscription) -> SubscriptionRead:
     return SubscriptionRead(
         subscription_id=s.id,
         revision=s.revision,
@@ -493,7 +500,7 @@ def _subscription(s: Subscription) -> SubscriptionRead:
         status=s.status,
         status_reason=s.status_reason,
         skip_backlog=s.skip_backlog,
-        renew_due=s.renew_due(datetime.now(BEIJING).date()),
+        renew_due=s.renew_due(today),
         last_checked_at=s.last_checked_at,
         next_check_at=s.next_check_at,
         created_at=s.created_at,
@@ -516,7 +523,8 @@ def _round(r: Round) -> RoundRead:
 async def subscriptions(
     user: WebUser, service: SubscriptionService = Depends(get_subscriptions)
 ):
-    return [_subscription(s) for s in await service.mine(user.subject)]
+    today = today_of(service.now())
+    return [_subscription(today, s) for s in await service.mine(user.subject)]
 
 
 @router.post(
@@ -549,7 +557,7 @@ async def subscribe(
             idempotency_key=payload.idempotency_key,
         )
     )
-    return _subscription(sub)
+    return _subscription(today_of(service.now()), sub)
 
 
 @router.get("/subscriptions/{subscription_id}", response_model=SubscriptionDetailRead)
@@ -560,7 +568,8 @@ async def subscription(
 ):
     sub, rounds = await _call(lambda: service.get(user.subject, subscription_id))
     return SubscriptionDetailRead(
-        subscription=_subscription(sub), rounds=[_round(r) for r in rounds]
+        subscription=_subscription(today_of(service.now()), sub),
+        rounds=[_round(r) for r in rounds],
     )
 
 
@@ -571,7 +580,8 @@ async def pause(
     service: SubscriptionService = Depends(get_subscriptions),
 ):
     return _subscription(
-        await _call(lambda: service.pause(user.subject, subscription_id))
+        today_of(service.now()),
+        await _call(lambda: service.pause(user.subject, subscription_id)),
     )
 
 
@@ -582,7 +592,8 @@ async def resume(
     service: SubscriptionService = Depends(get_subscriptions),
 ):
     return _subscription(
-        await _call(lambda: service.resume(user.subject, subscription_id))
+        today_of(service.now()),
+        await _call(lambda: service.resume(user.subject, subscription_id)),
     )
 
 
@@ -601,11 +612,12 @@ async def backlog(
 ):
     """当月超额没取的，下月补不补。"""
     return _subscription(
+        today_of(service.now()),
         await _call(
             lambda: service.set_skip_backlog(
                 user.subject, subscription_id, payload.skip
             )
-        )
+        ),
     )
 
 
@@ -624,9 +636,10 @@ async def renew(
     service: SubscriptionService = Depends(get_subscriptions),
 ):
     return _subscription(
+        today_of(service.now()),
         await _call(
             lambda: service.renew(token, user.subject, subscription_id, payload.ends_on)
-        )
+        ),
     )
 
 
@@ -638,7 +651,8 @@ async def unsubscribe(
     service: SubscriptionService = Depends(get_subscriptions),
 ):
     return _subscription(
-        await _call(lambda: service.cancel(token, user.subject, subscription_id))
+        today_of(service.now()),
+        await _call(lambda: service.cancel(token, user.subject, subscription_id)),
     )
 
 
@@ -743,7 +757,7 @@ class PickIn(BaseModel):
     refs: list[str] = Field(min_length=1, max_length=MAX_CANDIDATES)
     readings: list[Reading] = Field(min_length=1, max_length=4)
     follow_links: bool = False
-    deadline: datetime
+    deadline: AwareDatetime
     idempotency_key: str = Field(min_length=8, max_length=128)
 
 

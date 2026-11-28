@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
+import pytest
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 from test_supply_cninfo import FakeHttp
@@ -48,6 +50,11 @@ async def test_search_by_code_name_and_pinyin_and_refresh_once_a_day(db):
     assert await directory.search("茅台") == []
     assert await refreshes(db) == 1
 
+    assert await directory.refresh(CninfoCatalog(FakeHttp())) == 3
+    source = AsyncMock()
+    source.securities.return_value = []
+    with pytest.raises(RuntimeError, match="source_empty"):
+        await directory.refresh(source)
     assert await directory.refresh(CninfoCatalog(FakeHttp())) == 3
     assert [e.subject for e in await directory.search("茅台")] == ["600519.SH"]
     assert [e.subject for e in await directory.search("600519")] == ["600519.SH"]

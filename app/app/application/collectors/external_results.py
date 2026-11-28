@@ -71,7 +71,7 @@ def _metadata(
     item_metadata: object = None,
     extra: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    metadata = {"collector_source": source}
+    metadata = {}
     if isinstance(item_metadata, Mapping):
         for key, value in item_metadata.items():
             text = _string(value)
@@ -79,6 +79,7 @@ def _metadata(
                 metadata[str(key)] = text
     if extra:
         metadata.update(extra)
+    metadata["collector_source"] = source
     return metadata
 
 

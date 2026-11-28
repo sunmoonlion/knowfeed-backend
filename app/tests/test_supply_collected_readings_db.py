@@ -234,3 +234,19 @@ async def test_scanned_pdf_is_not_reported_as_ready_text(db):
     assert got[0].status != "ready"
     assert "text" not in got[0].receipt["readings"]
     assert ("failed", "text") in w.knowbase.calls
+
+
+async def test_one_copy_receipt_cannot_complete_two_demands_for_one_owner(db):
+    w = await world(db)
+    first, a, _ = await w.submit(readings=("original",))
+    second, b, _ = await w.submit(idem="another-sample-02", readings=("original",))
+    assert a[0].basis_ref != b[0].basis_ref
+    deliver = w.knowbase.deliver_collected
+
+    async def first_only(**kw):
+        return [r for r in await deliver(**kw) if r["item_ref"] == a[0].basis_ref]
+
+    w.knowbase.deliver_collected = first_only
+    assert await w.runner.run(await job_of(db, a[0].id)) == "done"
+    assert (await w.demands.get("knowbench", first.id))[1][0].status == "ready"
+    assert (await w.demands.get("knowbench", second.id))[1][0].status == "failed"

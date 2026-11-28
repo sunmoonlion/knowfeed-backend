@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import copy
 import importlib.util
 from pathlib import Path
 from uuid import uuid4
@@ -15,10 +13,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
-from test_info_delivery_db import upload
+from test_info_delivery_db import historical_distribution, upload
 
-from app.application.services import info_crawl_service as service
 from app.cli.distribution_preflight import audit_database
+from app.infrastructure.messaging.durable_tasks import enqueue_task
 from app.infrastructure.models.info import DistributionRecord
 
 MIGRATION = (
@@ -45,9 +43,17 @@ async def migrate(db, action):
 async def seed(db, monkeypatch, dispatch=False):
     async with db() as s:
         version = await upload(s, monkeypatch)
-        return await service.create_knowledge_distribution(
-            s, document_version_id=version.id, dispatch=dispatch
-        )
+        record = await historical_distribution(s, version)
+        if dispatch:
+            await enqueue_task(
+                s,
+                topic="knowfeed.distribution.dispatch.v1",
+                key=str(record.id),
+                payload={"distribution_id": str(record.id)},
+                deduplication_key=str(record.id),
+            )
+            await s.commit()
+        return record
 
 
 async def snapshot(db):
@@ -78,189 +84,6 @@ async def clone(db, record_id, dataset, *, protocol=True, value=1):
         dataset=dataset,
         protocol=value,
     )
-
-
-@pytest.mark.parametrize("dispatch", [False, True])
-async def test_concurrent_creators_share_one_record_and_command(
-    db, monkeypatch, dispatch
-):
-    async with db() as s:
-        version = await upload(s, monkeypatch)
-
-    async def create(index):
-        async with db() as s:
-            return await service.create_knowledge_distribution(
-                s,
-                document_version_id=version.id,
-                target_dataset=[None, "", "default"][index % 3],
-                dispatch=dispatch,
-            )
-
-    records = await asyncio.wait_for(
-        asyncio.gather(*(create(i) for i in range(12))), 15
-    )
-    assert len({r.id for r in records}) == 1
-    assert all(r.payload == records[0].payload for r in records)
-    assert await sql(db, "SELECT count(*) FROM distribution_record") == 1
-    assert await sql(db, COUNT_COMMANDS) == int(dispatch)
-
-
-async def test_manual_then_dispatch_is_one_intent_and_same_frozen_snapshot(
-    db, monkeypatch
-):
-    original = await seed(db, monkeypatch)
-    frozen = copy.deepcopy(original.payload)
-
-    async def must_not_select(*args, **kwargs):
-        raise AssertionError(
-            "duplicate creation must not select a replacement artifact"
-        )
-
-    monkeypatch.setattr(service, "_select_distribution_artifact", must_not_select)
-    for dispatch in (False, True, True, False):
-        async with db() as s:
-            result = await service.create_knowledge_distribution(
-                s, document_version_id=original.document_version_id, dispatch=dispatch
-            )
-        assert result.id == original.id
-        assert result.payload == frozen
-    assert await sql(db, COUNT_COMMANDS) == 1
-
-
-async def test_retry_after_commit_ack_loss_returns_committed_identity(db, monkeypatch):
-    async with db() as s:
-        version = await upload(s, monkeypatch)
-    async with db() as lost:
-        commit = lost.commit
-
-        async def commit_then_lose_response():
-            await commit()
-            raise ConnectionError("commit acknowledgement lost")
-
-        monkeypatch.setattr(lost, "commit", commit_then_lose_response)
-        with pytest.raises(ConnectionError, match="acknowledgement lost"):
-            await service.create_knowledge_distribution(
-                lost, document_version_id=version.id, dispatch=True
-            )
-    committed = await snapshot(db)
-    async with db() as retry:
-        repeated = await service.create_knowledge_distribution(
-            retry, document_version_id=version.id, dispatch=True
-        )
-    assert str(repeated.id) == committed[0]["id"]
-    assert await snapshot(db) == committed
-    assert await sql(db, COUNT_COMMANDS) == 1
-
-
-@pytest.mark.parametrize("status", ["running", "failed", "succeeded", "cancelled"])
-async def test_repeated_creation_keeps_state_receipt_and_does_not_retry(
-    db, monkeypatch, status
-):
-    original = await seed(db, monkeypatch)
-    async with db() as s:
-        await service.update_distribution_status(
-            s,
-            distribution_id=original.id,
-            status=status,
-            last_error="preserve",
-            metadata={"remote_id": "existing-receipt"},
-        )
-    before = await snapshot(db)
-    async with db() as s:
-        result = await service.create_knowledge_distribution(
-            s, document_version_id=original.document_version_id, dispatch=True
-        )
-    assert result.id == original.id and result.status == status
-    assert await snapshot(db) == before
-    assert await sql(db, COUNT_COMMANDS) == 0
-
-
-async def test_explicit_retry_retains_id_and_duplicate_create_keeps_generation(
-    db, monkeypatch
-):
-    original = await seed(db, monkeypatch, dispatch=True)
-    async with db() as s:
-        await service.update_distribution_status(
-            s, distribution_id=original.id, status="failed", last_error="timeout"
-        )
-        retried = await service.retry_distribution(s, distribution_id=original.id)
-        frozen = copy.deepcopy(retried.payload)
-        repeated = await service.create_knowledge_distribution(
-            s, document_version_id=original.document_version_id, dispatch=True
-        )
-    assert repeated.id == original.id
-    assert repeated.payload == frozen
-    assert len(repeated.payload["retry_history"]) == 1
-    assert await sql(db, COUNT_COMMANDS) == 2
-
-
-async def test_existing_identity_map_is_refreshed_before_deciding_to_dispatch(
-    db, monkeypatch
-):
-    original = await seed(db, monkeypatch)
-    async with db() as stale:
-        cached = await stale.get(DistributionRecord, original.id)
-        assert cached.status == "pending"
-        await stale.commit()
-        async with db() as current:
-            await service.update_distribution_status(
-                current,
-                distribution_id=original.id,
-                status="succeeded",
-                last_error=None,
-            )
-        repeated = await service.create_knowledge_distribution(
-            stale, document_version_id=original.document_version_id, dispatch=True
-        )
-        assert repeated is cached and repeated.status == "succeeded"
-    assert await sql(db, COUNT_COMMANDS) == 0
-
-
-async def test_distinct_datasets_and_versions_are_distinct_deliveries(db, monkeypatch):
-    original = await seed(db, monkeypatch)
-    async with db() as s:
-        other_dataset = await service.create_knowledge_distribution(
-            s,
-            document_version_id=original.document_version_id,
-            target_dataset="another",
-        )
-        version = await upload(s, monkeypatch)
-        other_version = await service.create_knowledge_distribution(
-            s, document_version_id=version.id
-        )
-    assert len({original.id, other_dataset.id, other_version.id}) == 3
-    assert (
-        len(
-            {
-                r.payload["idempotency_key"]
-                for r in (original, other_dataset, other_version)
-            }
-        )
-        == 3
-    )
-
-
-@pytest.mark.parametrize("existing", [False, True])
-async def test_outbox_failure_rolls_back_creation_or_reuse(db, monkeypatch, existing):
-    async with db() as s:
-        version = await upload(s, monkeypatch)
-        if existing:
-            await service.create_knowledge_distribution(
-                s, document_version_id=version.id
-            )
-    before = await snapshot(db)
-
-    async def fail(*args, **kwargs):
-        raise RuntimeError("injected outbox failure")
-
-    monkeypatch.setattr(service, "ensure_distribution_dispatch_outbox", fail)
-    with pytest.raises(RuntimeError, match="outbox failure"):
-        async with db() as s:
-            await service.create_knowledge_distribution(
-                s, document_version_id=version.id, dispatch=True
-            )
-    assert await snapshot(db) == before
-    assert await sql(db, COUNT_COMMANDS) == 0
 
 
 @pytest.mark.parametrize("dataset", [None, "", "default"])
@@ -347,10 +170,7 @@ async def test_nonempty_migration_roundtrip_preserves_legacy_rows_and_intents(
     await migrate(db, "upgrade")
     assert await snapshot(db) == before
     async with db() as s:
-        repeated = await service.create_knowledge_distribution(
-            s, document_version_id=original.document_version_id, dispatch=True
-        )
-    assert repeated.id == original.id
+        assert await s.get(DistributionRecord, original.id) is not None
     assert await snapshot(db) == before
     assert await sql(db, COUNT_COMMANDS) == 1
     await migrate(db, "downgrade")

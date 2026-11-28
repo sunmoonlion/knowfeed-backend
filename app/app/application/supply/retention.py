@@ -34,16 +34,16 @@ class OriginalRetention:
     async def purge_due(self, limit: int = BATCH) -> int:
         """删到期原件的内容；回删了几份。"""
         purged = 0
-        for original_id, object_key in await self.repo.due_originals(self.now(), limit):
+        for original_id, _ in await self.repo.due_originals(self.now(), limit):
             try:
-                await self.objects.delete(object_key)
+                if await self.repo.purge_if_due(
+                    original_id, self.now(), self.objects.delete
+                ):
+                    purged += 1
             except Exception as exc:  # 下一轮再删；不让一份卡住整批
                 log.warning(
                     "supply_original_purge_failed original=%s error=%s",
                     original_id,
                     type(exc).__name__,
                 )
-                continue
-            if await self.repo.mark_purged(original_id, self.now()):
-                purged += 1
         return purged

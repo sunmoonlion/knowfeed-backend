@@ -166,10 +166,11 @@ class SubscriptionService:
             purpose=clean_purpose,
             skip_backlog=skip_backlog,
         )
+        lease = str(uuid.uuid4())
         resumed_sub_id: str | None = None
         if idempotency_key is not None:
             prior = await self.supply.claim_submission(
-                owner, idempotency_key, digest, now
+                owner, idempotency_key, digest, now, lease
             )
             if prior is not None:
                 if prior["digest"] != digest:
@@ -201,7 +202,7 @@ class SubscriptionService:
                         return found
         if self.user is None:
             if idempotency_key is not None:
-                await self.supply.drop_submission(owner, idempotency_key)
+                await self.supply.drop_submission(owner, idempotency_key, lease)
             raise SupplyError(503, "knowbase_unconfigured", "knowbase is not set up")
         check_at = max(now, _midnight(starts))
         draft = Subscription(
@@ -236,18 +237,18 @@ class SubscriptionService:
                 )
             if idempotency_key is not None:
                 await self.supply.save_submission_progress(
-                    owner, idempotency_key, {"subscription_id": sub.id}
+                    owner, idempotency_key, {"subscription_id": sub.id}, lease
                 )
         except Exception:
             if idempotency_key is not None:
-                await self.supply.drop_submission(owner, idempotency_key)
+                await self.supply.drop_submission(owner, idempotency_key, lease)
             raise
         try:
             await self.user.subscribe(token, sub.id, sub.revision, sub.scope())
         except Exception:
-            await self.repo.remove(sub.id)
             if idempotency_key is not None:
-                await self.supply.drop_submission(owner, idempotency_key)
+                await self.supply.drop_submission(owner, idempotency_key, lease)
+            await self.repo.remove(sub.id)
             raise
         ready_sub = (
             await self.repo.change(
@@ -257,7 +258,7 @@ class SubscriptionService:
         )
         if idempotency_key is not None:
             await self.supply.finish_submission(
-                owner, idempotency_key, None, {"subscription_id": ready_sub.id}
+                owner, idempotency_key, None, {"subscription_id": ready_sub.id}, lease
             )
         return ready_sub
 
@@ -385,7 +386,8 @@ class SubscriptionService:
         """撤订阅：撤 knowbase 里的范围同意——各修订都撤（续订过的旧修订也撤，二审第 15
         条），不再生成新需求，它生成的在途项取消。"""
         sub = await self._own(owner, subscription_id)
-        if sub.status in ("cancelled",):
+        if sub.status == "cancelled":
+            await self.repo.end_items(sub, REASON_SUBSCRIPTION_ENDED, self.now())
             return sub
         if self.user is None:
             raise SupplyError(503, "knowbase_unconfigured", "knowbase is not set up")

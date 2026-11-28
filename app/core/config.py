@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.domain.cross_app import Source, Target, parse_sources, parse_targets
+from app.domain.cross_app import APP, Source, Target, parse_sources, parse_targets
 
 BrowserSurface = Literal["admin", "web"]
 
@@ -150,7 +150,9 @@ class Settings(BaseSettings):
     )
 
     # Info domain: original-document object storage.
-    storage_backend: str = Field(default="local", validation_alias="STORAGE_BACKEND")
+    storage_backend: Literal["local", "s3"] = Field(
+        default="local", validation_alias="STORAGE_BACKEND"
+    )
     storage_local_root: str = Field(
         default=".local-storage/knowfeed-originals",
         validation_alias="STORAGE_LOCAL_ROOT",
@@ -275,14 +277,15 @@ class Settings(BaseSettings):
     supply_global_rate_per_minute: int = Field(
         default=60, ge=1, le=6000, validation_alias="SUPPLY_GLOBAL_RATE_PER_MINUTE"
     )
-    # 渲染工作负载（SDD 0045 第 3.2 节「无头浏览器放 knowfeed 自己的一个单独工作负载」；
-    # decisions 10-29「发版前补齐」④：工作负载与出网规则由平台起）。地址没配就不渲染，
-    # 要渲染的渠道照实回 render_unavailable
+    # Wind 服务端渠道（#82）：账号密钥只从私有配置读；渠道登记的 owner_subject 要和它一致
     wind_api_key: SecretStr = Field(
         default=SecretStr(""), validation_alias="WIND_API_KEY"
     )
     wind_owner_subject: str = Field(default="", validation_alias="WIND_OWNER_SUBJECT")
 
+    # 渲染工作负载（SDD 0045 第 3.2 节「无头浏览器放 knowfeed 自己的一个单独工作负载」；
+    # decisions 10-29「发版前补齐」④：工作负载与出网规则由平台起）。地址没配就不渲染，
+    # 要渲染的渠道照实回 render_unavailable
     supply_render_url: str = Field(default="", validation_alias="SUPPLY_RENDER_URL")
     supply_render_timeout_seconds: float = Field(
         default=60.0, gt=0, le=300, validation_alias="SUPPLY_RENDER_TIMEOUT_SECONDS"
@@ -290,6 +293,11 @@ class Settings(BaseSettings):
     supply_process_max_running: int = Field(
         default=2, ge=1, le=50, validation_alias="SUPPLY_PROCESS_MAX_RUNNING"
     )
+
+    @field_validator("storage_backend", mode="before")
+    @classmethod
+    def normalize_storage_backend(cls, value):
+        return value.lower() if isinstance(value, str) else value
 
     @field_validator("cross_app_sources_json")
     @classmethod
@@ -319,11 +327,17 @@ class Settings(BaseSettings):
             return value
         normalized = value.replace("postgresql://", "postgresql+asyncpg://", 1)
         parts = urlsplit(normalized)
-        query = [
-            (key, item)
-            for key, item in parse_qsl(parts.query, keep_blank_values=True)
-            if key != "sslmode"
-        ]
+        query = []
+        ssl_policy = None
+        for key, item in parse_qsl(parts.query, keep_blank_values=True):
+            if key in {"ssl", "sslmode"}:
+                if ssl_policy is not None and ssl_policy != item:
+                    raise ValueError("Conflicting database SSL settings")
+                if ssl_policy is None:
+                    query.append(("ssl", item))
+                ssl_policy = item
+            else:
+                query.append((key, item))
         return urlunsplit(
             (
                 parts.scheme,
@@ -338,10 +352,7 @@ class Settings(BaseSettings):
     def validate_base_security(self) -> Settings:
         if not self.deployment_id.strip():
             raise ValueError("DEPLOYMENT_ID cannot be empty")
-        if not self.app_slug or any(
-            char not in "abcdefghijklmnopqrstuvwxyz0123456789-"
-            for char in self.app_slug
-        ):
+        if not APP.fullmatch(self.app_slug):
             raise ValueError("APP_SLUG must use lowercase letters, digits and hyphens")
         if any(item == "*" for item in self._split_csv(self.allowed_hosts)):
             if self.is_production:
@@ -398,7 +409,8 @@ class Settings(BaseSettings):
             or parsed.fragment
         ):
             raise ValueError(f"{field} must contain origin-only HTTP(S) URLs")
-        return f"{parsed.scheme}://{parsed.hostname}{port}"
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        return f"{parsed.scheme}://{host}{port}"
 
     @staticmethod
     def _validate_relative_path(value: str, *, field: str) -> str:
@@ -576,8 +588,8 @@ class Settings(BaseSettings):
             raise ValueError(
                 "CASDOOR_DISCOVERY_URL must use the standard discovery path"
             )
-        discovery_origin = f"{discovery.scheme}://{discovery.hostname}" + (
-            f":{discovery.port}" if discovery.port is not None else ""
+        discovery_origin = self._strict_origin(
+            urlunsplit((discovery.scheme, discovery.netloc, "", "", "")), field="origin"
         )
         if discovery_origin != provider_origin:
             raise ValueError(
@@ -615,8 +627,9 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"{item.upper()}_CASDOOR_REDIRECT_URI must end at {expected_path}"
                 )
-            redirect_origin = f"{redirect.scheme}://{redirect.hostname}" + (
-                f":{redirect.port}" if redirect.port is not None else ""
+            redirect_origin = self._strict_origin(
+                urlunsplit((redirect.scheme, redirect.netloc, "", "", "")),
+                field="origin",
             )
             if redirect_origin != profile.frontend_base_url:
                 raise ValueError(
@@ -696,6 +709,10 @@ class Settings(BaseSettings):
                 len(item) > 128 for item in normalized
             ):
                 raise ValueError("SERVICE_AUTH_SUBJECT_BINDINGS_JSON is invalid")
+            if subject.strip() in result:
+                raise ValueError(
+                    "SERVICE_AUTH_SUBJECT_BINDINGS_JSON has a duplicate subject"
+                )
             result[subject.strip()] = normalized
         return result
 
@@ -726,17 +743,21 @@ class Settings(BaseSettings):
         )
 
     @property
-    def elasticsearch_write_target(self) -> str:
+    def elasticsearch_write_alias(self) -> str | None:
         if not self.elasticsearch_aliases:
-            return self.elasticsearch_index
+            return None
         try:
             aliases = json.loads(self.elasticsearch_aliases)
         except json.JSONDecodeError:
-            return self.elasticsearch_index
-        information = aliases.get("information")
+            return None
+        information = aliases.get("information") if isinstance(aliases, dict) else None
         if isinstance(information, dict) and information.get("write"):
             return str(information["write"])
-        return self.elasticsearch_index
+        return None
+
+    @property
+    def elasticsearch_write_target(self) -> str:
+        return self.elasticsearch_write_alias or self.elasticsearch_index
 
     model_config = SettingsConfigDict(
         env_file=".env",

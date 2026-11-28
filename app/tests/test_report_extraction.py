@@ -329,7 +329,7 @@ def test_reading_stops_once_the_three_statements_have_ended():
 
     got = extract_statements(feed())
     assert got.complete
-    assert consumed == [80, 81, 82, 83, 84, 85, 86] and got.pages_read == 6
+    assert consumed == [80, 81, 82, 83, 84, 85] and got.pages_read == 6
 
 
 @pytest.mark.parametrize(

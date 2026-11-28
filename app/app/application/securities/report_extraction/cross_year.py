@@ -26,13 +26,13 @@ from app.domain.securities.report_statements import (
     CrossYearItem,
     CrossYearResult,
     ExtractedStatement,
+    per_share,
 )
 
 # 单位认错时两个数恰好差一千、一万、一百万倍（千元、万元、百万元），允许百分之一的出入
 _UNIT_FACTORS = (Decimal(1000), Decimal(10000), Decimal(1000000))
 _UNIT_SLACK = Decimal("0.01")
 _MIN_TRUNCATED_DIGITS = 2
-_PER_SHARE = "每股"  # 每股收益以元每股计，不随报表的单位变
 _UNLABELLED = "（无标签）"
 # 按数配对只用于够大的数：小的数（零、几元、每股收益）碰巧相同的可能太大
 _MIN_VALUE_TO_PAIR = Decimal(1000)
@@ -48,7 +48,7 @@ def _by_label(
         if value is None:
             continue
         label = normalize(strip_note(row.label)) or _UNLABELLED
-        factor = Decimal(1) if _PER_SHARE in row.label else statement.factor
+        factor = Decimal(1) if per_share(row.label) else statement.factor
         found[label].append((value * factor, row.page))
     return found
 
@@ -130,7 +130,13 @@ def cross_check(
         for n, ((a, page_a), (b, page_b)) in enumerate(
             zip(mine, other, strict=True), 1
         ):
-            item(label, n, a, b, judge(a, b, tolerance), page_a, page_b)
+            # EPS is already denominated per share. Compare at the coarser printed precision.
+            row_tolerance = (
+                Decimal(1).scaleb(max(a.as_tuple().exponent, b.as_tuple().exponent)) / 2
+                if per_share(label)
+                else tolerance
+            )
+            item(label, n, a, b, judge(a, b, row_tolerance), page_a, page_b)
     return CrossYearResult(
         earlier.statement, fiscal_year, tuple(_pair_by_value(items, tolerance))
     )
@@ -154,7 +160,7 @@ def _pair_by_value(
         if entry.verdict not in unpaired:
             continue
         value = entry.earlier if entry.earlier is not None else entry.later
-        if value is None or abs(value) < _MIN_VALUE_TO_PAIR:
+        if value is None or per_share(entry.label) or abs(value) < _MIN_VALUE_TO_PAIR:
             continue
         (left if entry.earlier is not None else right)[bucket(value)].append(entry)
     used: set[int] = set()

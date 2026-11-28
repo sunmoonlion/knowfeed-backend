@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -243,7 +243,7 @@ class SqlSupplyRepository:
             return _demand(row) if row is not None else None
 
     async def claim_submission(
-        self, owner: str, key: str, digest: str, at: datetime
+        self, owner: str, key: str, digest: str, at: datetime, lease: str
     ) -> dict[str, object] | None:
         """web端一次提交先占位（二审第 12 条、三审第 8 条）：占到了回 None；这个（用户，钥匙）
         早有了就回那一条（摘要、需求单编号、结果，结果为空是还在办）。若前一次进程崩溃留下半截记录
@@ -255,6 +255,7 @@ class SqlSupplyRepository:
                     owner_subject=owner,
                     idempotency_key=key,
                     digest=digest,
+                    lease=uuid.UUID(lease),
                     created_at=at,
                 )
                 .on_conflict_do_nothing()
@@ -268,62 +269,96 @@ class SqlSupplyRepository:
             assert row is not None
             in_flight = row.result is None
             has_pending = isinstance(row.result, dict) and "_pending" in row.result
-            if (in_flight and row.created_at <= at - SUBMISSION_TTL) or has_pending:
-                if row.digest == digest:
+            if in_flight or has_pending:
+                expired = row.created_at <= at - SUBMISSION_TTL
+                if (expired or (has_pending and row.lease is None)) and (
+                    row.digest == digest or in_flight
+                ):
+                    row.lease = uuid.UUID(lease)
                     row.created_at = at
-                    if row.result is None:
-                        return None
-                    return {
-                        "digest": row.digest,
-                        "demand_id": None,
-                        "result": None,
-                        "resumed": dict(row.result),
-                    }
-                if row.result is None:
                     row.digest = digest
-                    row.created_at = at
-                    return None
+                    if in_flight:
+                        return None
+                    return {"digest": digest, "resumed": dict(row.result)}
+                return {"digest": row.digest, "result": None, "demand_id": None}
             return {
                 "digest": row.digest,
                 "demand_id": str(row.demand_id) if row.demand_id else None,
                 "result": None if in_flight else row.result,
             }
 
-    async def save_submission_progress(
-        self, owner: str, key: str, progress: dict[str, object]
-    ) -> None:
-        """记下已向 knowbase 留下的确认单编号：若进程在落库前崩溃，超时后同键重试直接接着用。"""
-        async with self._sessions()() as session, session.begin():
-            await session.execute(
-                update(SupplyWebSubmission)
-                .where(
-                    SupplyWebSubmission.owner_subject == owner,
-                    SupplyWebSubmission.idempotency_key == key,
-                )
-                .values(result={"_pending": True, **progress})
+    async def _owned_submission(
+        self, session: AsyncSession, owner: str, key: str, lease: str
+    ) -> SupplyWebSubmission:
+        row = await session.get(SupplyWebSubmission, (owner, key), with_for_update=True)
+        if row is None or row.lease != uuid.UUID(lease):
+            raise SupplyError(
+                409, "submission_lease_lost", "this submission has been taken over"
             )
+        return row
+
+    async def claim_search_pick(
+        self, owner: str, key: str, lease: str, search_id: str, at: datetime
+    ) -> bool:
+        async with self._sessions()() as session, session.begin():
+            submission = await self._owned_submission(session, owner, key, lease)
+            if (submission.result or {}).get("search_id") == search_id:
+                return True
+            row = await session.get(
+                SupplySearch, uuid.UUID(search_id), with_for_update=True
+            )
+            if (
+                row is None
+                or row.owner_subject != owner
+                or row.status != "ready"
+                or (row.expires_at and row.expires_at <= at)
+            ):
+                return False
+            row.status = "ended"
+            submission.result = {"_pending": True, "search_id": search_id}
+            return True
+
+    async def save_submission_progress(
+        self, owner: str, key: str, progress: dict[str, object], lease: str
+    ) -> None:
+        async with self._sessions()() as session, session.begin():
+            row = await self._owned_submission(session, owner, key, lease)
+            row.result = {**(row.result or {}), "_pending": True, **progress}
 
     async def finish_submission(
-        self, owner: str, key: str, demand_id: str | None, result: dict[str, object]
+        self,
+        owner: str,
+        key: str,
+        demand_id: str | None,
+        result: dict[str, object],
+        lease: str,
     ) -> None:
         async with self._sessions()() as session, session.begin():
-            await session.execute(
-                update(SupplyWebSubmission)
-                .where(
-                    SupplyWebSubmission.owner_subject == owner,
-                    SupplyWebSubmission.idempotency_key == key,
-                )
-                .values(
-                    demand_id=uuid.UUID(demand_id) if demand_id else None, result=result
-                )
-            )
+            row = await self._owned_submission(session, owner, key, lease)
+            row.demand_id = uuid.UUID(demand_id) if demand_id else None
+            row.result = result
+            row.lease = None
 
-    async def drop_submission(self, owner: str, key: str) -> None:
-        """没办成（knowbase 拒了、核不过）：放开这个钥匙，本人改了再提可以用回它。"""
+    async def drop_submission(
+        self, owner: str, key: str, lease: str, *, keep_progress: bool = False
+    ) -> None:
         async with self._sessions()() as session, session.begin():
-            row = await session.get(SupplyWebSubmission, (owner, key))
-            if row is not None and (row.result is None or "_pending" in row.result):
-                await session.delete(row)
+            row = await self._owned_submission(session, owner, key, lease)
+            if keep_progress:
+                row.lease = None
+                return
+            search_id = (row.result or {}).get("search_id")
+            if search_id:
+                await session.execute(
+                    update(SupplySearch)
+                    .where(
+                        SupplySearch.id == uuid.UUID(search_id),
+                        SupplySearch.owner_subject == owner,
+                        SupplySearch.status == "ended",
+                    )
+                    .values(status="ready")
+                )
+            await session.delete(row)
 
     async def item(self, item_id: str) -> tuple[DemandItem, Demand] | None:
         try:
@@ -341,7 +376,7 @@ class SqlSupplyRepository:
             return (_item(row[0]), _demand(row[1])) if row is not None else None
 
     async def demands_of(
-        self, owner: str, limit: int
+        self, owner: str, limit: int, offset: int = 0
     ) -> list[tuple[Demand, list[DemandItem]]]:
         """本人名下的需求单（新的在前），连同各项。"""
         async with self._sessions()() as session:
@@ -351,7 +386,10 @@ class SqlSupplyRepository:
                     await session.execute(
                         select(SupplyDemand)
                         .where(SupplyDemand.owner_subject == owner)
-                        .order_by(SupplyDemand.created_at.desc())
+                        .order_by(
+                            SupplyDemand.created_at.desc(), SupplyDemand.id.desc()
+                        )
+                        .offset(offset)
                         .limit(limit)
                     )
                 ).scalars()
@@ -622,16 +660,6 @@ class SqlSupplyRepository:
             [i.id for i in items], "cancelled", at, reason=reason
         )
 
-    async def revive_original(self, original_id: str, purge_after: datetime) -> None:
-        """内容放回去了：删除记录清掉，到期时间先按这次取到时算（交付成了再从交付时
-        算）；交付一直没成的也不会永远留着（独立审第 13 条）。"""
-        async with self._sessions()() as session, session.begin():
-            await session.execute(
-                update(SupplyOriginal)
-                .where(SupplyOriginal.id == uuid.UUID(original_id))
-                .values(purged_at=None, purge_after=purge_after)
-            )
-
     async def delivered_original(
         self, channel_id: str, channel_doc_id: str
     ) -> tuple[Original, OriginalDelivery] | None:
@@ -649,6 +677,7 @@ class SqlSupplyRepository:
                         SupplyOriginalDelivery.channel_id == channel_id,
                         SupplyOriginalDelivery.channel_doc_id == channel_doc_id,
                         SupplyOriginalDelivery.zone == "disclosure",
+                        SupplyOriginalDelivery.source_verified.is_(True),
                         SupplyOriginalDelivery.owner_subject == "public:disclosure",
                     )
                     .order_by(SupplyOriginalDelivery.delivered_at.desc())
@@ -691,43 +720,53 @@ class SqlSupplyRepository:
                     SupplyOriginal.channel_id == channel,
                     SupplyOriginal.channel_doc_id == query,
                     SupplyOriginal.purged_at.is_(None),
+                    SupplyOriginal.purge_pending.is_(False),
                 )
                 .order_by(SupplyOriginal.fetched_at.desc())
                 .limit(1)
             )
             return _original(row) if row is not None else None
 
-    async def find_original(self, sha256: str) -> Original | None:
-        async with self._sessions()() as session:
-            row = await session.scalar(
-                select(SupplyOriginal).where(SupplyOriginal.sha256 == sha256)
-            )
-            return _original(row) if row is not None else None
-
-    async def save_original(
-        self, original: Original, meta: dict[str, object]
+    async def keep_original(
+        self,
+        original: Original,
+        meta: dict[str, object],
+        write: Callable[[str], Awaitable[None]],
     ) -> Original:
         async with self._sessions()() as session, session.begin():
-            existing = await session.scalar(
-                select(SupplyOriginal).where(SupplyOriginal.sha256 == original.sha256)
+            created = await session.scalar(
+                insert(SupplyOriginal)
+                .values(
+                    id=uuid.UUID(original.id),
+                    sha256=original.sha256,
+                    channel_id=original.channel_id,
+                    channel_doc_id=original.channel_doc_id,
+                    source_url=original.source_url,
+                    media_type=original.media_type,
+                    size_bytes=original.size_bytes,
+                    object_key=original.object_key,
+                    meta=meta,
+                    fetched_at=original.fetched_at,
+                    purge_after=original.purge_after,
+                )
+                .on_conflict_do_nothing(index_elements=["sha256"])
+                .returning(SupplyOriginal.id)
             )
-            if existing is not None:
-                return _original(existing)
-            row = SupplyOriginal(
-                id=uuid.UUID(original.id),
-                sha256=original.sha256,
-                channel_id=original.channel_id,
-                channel_doc_id=original.channel_doc_id,
-                source_url=original.source_url,
-                media_type=original.media_type,
-                size_bytes=original.size_bytes,
-                object_key=original.object_key,
-                meta=dict(meta),
-                fetched_at=original.fetched_at,
-                purge_after=original.purge_after,
-            )
-            session.add(row)
-            await session.flush()
+            row = (
+                await session.scalars(
+                    select(SupplyOriginal)
+                    .where(SupplyOriginal.sha256 == original.sha256)
+                    .with_for_update()
+                )
+            ).one()
+            if created or row.purge_pending or row.purged_at is not None:
+                await write(row.object_key)
+            row.purge_pending = False
+            row.purged_at = None
+            if original.purge_after and (
+                not row.purge_after or original.purge_after > row.purge_after
+            ):
+                row.purge_after = original.purge_after
             return _original(row)
 
     async def mark_delivered(
@@ -737,6 +776,7 @@ class SqlSupplyRepository:
         purge_after: datetime,
         deliveries: Sequence[OriginalDelivery] | None = None,
         *,
+        restore: Callable[[str], Awaitable[None]],
         channel_id: str | None = None,
         channel_doc_id: str | None = None,
         zone: str = "disclosure",
@@ -749,8 +789,13 @@ class SqlSupplyRepository:
             )
             if row is None:
                 return
-            row.delivered_at = at
-            row.purge_after = purge_after
+            if row.purge_pending or row.purged_at is not None:
+                await restore(row.object_key)
+                row.purge_pending = False
+                row.purged_at = None
+            row.delivered_at = max(at, row.delivered_at) if row.delivered_at else at
+            if row.purge_after is None or purge_after > row.purge_after:
+                row.purge_after = purge_after
             cid = channel_id or row.channel_id
             doc_id = channel_doc_id or row.channel_doc_id
             for d in deliveries or []:
@@ -770,6 +815,7 @@ class SqlSupplyRepository:
                     stmt.on_conflict_do_update(
                         constraint="uq_supply_original_delivery",
                         set_={
+                            "source_verified": True,
                             "original_id": row.id,
                             "knowbase_material_id": d.knowbase_material_id,
                             "knowbase_version_no": d.knowbase_version_no,

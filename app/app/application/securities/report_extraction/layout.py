@@ -79,7 +79,25 @@ def lines_of(words: Sequence[Word]) -> list[list[Word]]:
             merged[-1] = sorted(merged[-1] + line, key=lambda w: w.x0)
         else:
             merged.append(line)
-    return merged
+    # A right-aligned cell can wrap only its closing bracket to the next line.
+    complete = []
+    for line in merged:
+        if complete and all(w.text in (")", "）") for w in line):
+            previous = complete[-1]
+            for close in line:
+                for i, word in enumerate(previous):
+                    if (
+                        abs(word.x1 - close.x1) <= _TOUCHING
+                        and 0 < close.top - word.top < 16
+                        and is_number(word.text + close.text)
+                    ):
+                        previous[i] = Word(
+                            word.text + close.text, word.x0, word.x1, word.top
+                        )
+                        break
+        else:
+            complete.append(line)
+    return complete
 
 
 def text_of(line: Sequence[Word]) -> str:
@@ -119,7 +137,13 @@ def declared_unit_in(text: str) -> str | None:
 
 
 def is_number(text: str) -> bool:
-    return NUMBER.match(text) is not None and _LEADING_ZERO.match(text) is None
+    has_open = "(" in text or "（" in text
+    has_close = ")" in text or "）" in text
+    return (
+        has_open == has_close
+        and NUMBER.fullmatch(text) is not None
+        and not _LEADING_ZERO.match(text)
+    )
 
 
 def is_numeric(text: str) -> bool:
@@ -137,11 +161,12 @@ def join_split_numbers(line: Sequence[Word]) -> list[Word]:
         last = joined[-1] if joined else None
         if (
             last is not None
-            and is_numeric(last.text)
-            and is_numeric(word.text)
+            and (is_numeric(last.text) or last.text in ("(", "（"))
+            and (is_numeric(word.text) or word.text in (")", "）"))
             and word.x0 - last.x1 <= _TOUCHING
         ):
-            joined[-1] = Word(last.text + word.text, last.x0, word.x1, last.top)
+            edge = last.x1 if word.text in (")", "）") else word.x1
+            joined[-1] = Word(last.text + word.text, last.x0, edge, last.top)
         else:
             joined.append(word)
     return joined
@@ -149,6 +174,8 @@ def join_split_numbers(line: Sequence[Word]) -> list[Word]:
 
 def amount(token: str) -> Decimal:
     """年报上印的数。括号和负号都表示负数。"""
+    if not is_number(token):
+        raise ValueError("invalid printed amount")
     text = (
         token.replace(",", "")
         .replace("（", "(")

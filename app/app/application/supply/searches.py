@@ -82,18 +82,6 @@ class SearchService:
     ) -> Search:
         cleaned = check_search(topic, sites, wanted)
         now = self.now()
-        if subscription is None:
-            # 频率配额（0045 第 2.4 节）：按用户每小时几次、同时在找几个（拟值）
-            if await self.repo.count_searches(owner, now - timedelta(hours=1)) >= (
-                SEARCHES_PER_HOUR
-            ):
-                raise SupplyError(
-                    429, "quota_search_rate", "too many searches this hour"
-                )
-            if await self.repo.open_searches(owner) >= OPEN_SEARCHES:
-                raise SupplyError(
-                    429, "quota_open_searches", "too many searches running"
-                )
         channels = [c for c in await self.supply.channels() if _searchable(c)]
         if cleaned:
             channels = [
@@ -108,14 +96,16 @@ class SearchService:
         to_ask: list[Channel] = []
         for c in channels:
             found = await self.repo.recent_candidates(
-                c.id, topic.strip(), now - REUSE_WITHIN
+                c.id, topic.strip(), now - REUSE_WITHIN, wanted=wanted, sites=cleaned
             )
             if found is None:
                 to_ask.append(c)
             else:
-                reused += [{k: v for k, v in x.items() if k != "ref"} for x in found][
-                    :wanted
-                ]
+                reused += [
+                    {k: v for k, v in x.items() if k != "ref"}
+                    for x in found
+                    if _matches_sites(x, cleaned)
+                ][:wanted]
         status = "searching" if to_ask else ("ready" if channels else "ended")
         search = Search(
             id=self.new_id(),
@@ -149,7 +139,13 @@ class SearchService:
             )
             for c in to_ask
         ]
-        await self.repo.add_search(search, jobs, reused)
+        await self.repo.add_search(
+            search,
+            jobs,
+            reused,
+            hourly_limit=SEARCHES_PER_HOUR,
+            open_limit=OPEN_SEARCHES,
+        )
         return await self.repo.get_search(search.id) or search
 
     async def get(self, owner: str, search_id: str) -> Search:
@@ -205,8 +201,9 @@ class SearchService:
             follow_links,
             deadline,
         )
+        lease = str(uuid.uuid4())
         prior = await self.supply.claim_submission(
-            owner, idempotency_key, digest, self.now()
+            owner, idempotency_key, digest, self.now(), lease
         )
         resumed_confirmation: dict[str, object] | None = None
         if prior is not None:
@@ -233,11 +230,10 @@ class SearchService:
                 assert demand is not None
                 return demand, await self.supply.items_of(demand.id), True
         if resumed_confirmation is None:
-            if search.status != "ready":
-                await self.supply.drop_submission(owner, idempotency_key)
-                raise SupplyError(409, "search_not_ready", "no candidates to pick now")
-            if not await self.repo.claim_search_pick(search.id, owner):
-                await self.supply.drop_submission(owner, idempotency_key)
+            if not await self.supply.claim_search_pick(
+                owner, idempotency_key, lease, search.id, self.now()
+            ):
+                await self.supply.drop_submission(owner, idempotency_key, lease)
                 raise SupplyError(409, "search_not_ready", "no candidates to pick now")
         confirmed_saved = resumed_confirmation is not None
         try:
@@ -310,7 +306,7 @@ class SearchService:
                         supply={},
                     )
                     await self.supply.save_submission_progress(
-                        owner, idempotency_key, {"confirmed": confirmation}
+                        owner, idempotency_key, {"confirmed": confirmation}, lease
                     )
                     confirmed_saved = True
                 confirmed_items = confirmation.get("items")
@@ -351,13 +347,13 @@ class SearchService:
                     deadline=deadline,
                 )
         except Exception:
-            if not confirmed_saved:
-                await self.repo.restore_search_ready(search.id)
-                await self.supply.drop_submission(owner, idempotency_key)
+            await self.supply.drop_submission(
+                owner, idempotency_key, lease, keep_progress=confirmed_saved
+            )
             raise
         demand, made_items, _ = made
         await self.supply.finish_submission(
-            owner, idempotency_key, demand.id, {"picked": True}
+            owner, idempotency_key, demand.id, {"picked": True}, lease
         )
         return demand, made_items, False
 
@@ -378,6 +374,16 @@ def _pick_digest(
     }
     text = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _matches_sites(candidate: dict, sites: tuple[str, ...]) -> bool:
+    if not sites:
+        return True
+    try:
+        host = site_of(str(candidate.get("url") or ""))
+    except SupplyError:
+        return False
+    return any(on_site(host, domain) for domain in sites)
 
 
 def _searchable(channel: Channel) -> bool:
@@ -408,8 +414,13 @@ class SearchRunner:
             channel,
             adapter.search(str(job.payload["topic"]), int(job.payload["wanted"])),  # type: ignore[arg-type]
         )
+        search = await self.repo.get_search(str(job.payload["search_id"]))
+        if search is None or search.status != "searching":
+            return "done"
         marked = []
         for n, candidate in enumerate(found):
+            if not _matches_sites(candidate, search.sites):
+                continue
             marked.append(
                 {
                     **candidate,

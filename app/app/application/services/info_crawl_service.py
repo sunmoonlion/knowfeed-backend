@@ -8,28 +8,22 @@ import time
 import uuid
 from collections import Counter
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
-from urllib.parse import quote
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.audit_context import get_context
 from app.application.collectors import CollectorAdapter
 from app.application.collectors import get_collector_adapter as _build_collector_adapter
+from app.application.collectors.base import parse_published_at
 from app.application.errors.exceptions import ConcurrencyConflictError
-from app.application.services.delivery_outbox import ensure_distribution_dispatch_outbox
 from app.application.services.durable_tasks import (
     assert_execution_current,
     enqueue_task,
 )
 from app.domain.info_identity_v1 import identity_key_v1, normalize_url_v1
 from app.infrastructure.external.crawl_http import fetch_crawl_url
-from app.infrastructure.external.knowbase_app import (
-    KnowbaseAppNotConfiguredError,
-    get_knowbase_app_client,
-)
 from app.infrastructure.messaging.durable_delivery import DeliveryLeaseLost
 from app.infrastructure.models.info import (
     CrawlJob,
@@ -53,10 +47,6 @@ from core.config import get_settings
 logger = logging.getLogger(__name__)
 _SIMHASH_BITS = 64
 _NEAR_DUPLICATE_THRESHOLD = 0.84
-
-
-class ArtifactNotDistributableError(ValueError):
-    """The document version has no immutable artifact safe for cross-app use."""
 
 
 try:
@@ -172,13 +162,7 @@ def _extract_html(html: str, url: str) -> tuple[str, str, str, datetime | None]:
 
     metadata = trafilatura.extract_metadata(html)
     title = metadata.title if metadata and metadata.title else url
-    published_at = None
-    if metadata and metadata.date:
-        try:
-            parsed = parsedate_to_datetime(metadata.date)
-            published_at = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-        except (TypeError, ValueError):
-            published_at = None
+    published_at = parse_published_at(metadata.date) if metadata else None
 
     markdown_candidate = trafilatura.extract(
         html,
@@ -967,176 +951,6 @@ async def list_artifacts(
     return list(result.scalars())
 
 
-async def create_knowledge_distribution(
-    session: AsyncSession,
-    *,
-    document_version_id: uuid.UUID,
-    target_dataset: str | None = None,
-    dispatch: bool = False,
-) -> DistributionRecord:
-    dataset_key = target_dataset or "default"
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,119}", dataset_key):
-        raise ValueError("target_dataset must be a lowercase stable dataset key")
-    # Lock the existing parent, not a possibly absent distribution. Concurrent
-    # creators serialize here; the database unique index also fences other writers.
-    version = (
-        await session.execute(
-            select(InfoDocumentVersion)
-            .where(InfoDocumentVersion.id == document_version_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
-    if version is None:
-        raise ValueError(f"document version not found: {document_version_id}")
-    existing = (
-        await session.execute(
-            select(DistributionRecord)
-            .where(
-                DistributionRecord.document_version_id == version.id,
-                DistributionRecord.target_app == "knowbase-app",
-                func.coalesce(
-                    func.nullif(DistributionRecord.target_dataset, ""), "default"
-                )
-                == dataset_key,
-            )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
-    if existing is not None:
-        # Creation is not a retry: keep the frozen artifact, identity, history,
-        # receipts and terminal/running state. A manual pending row may be sent.
-        if dispatch and existing.status == "pending":
-            await ensure_distribution_dispatch_outbox(
-                session, distribution_id=existing.id
-            )
-        await session.commit()
-        await session.refresh(existing)
-        return existing
-    document = await session.get(InfoDocument, version.document_id)
-    if document is None:
-        raise ValueError(f"document not found: {version.document_id}")
-    artifact = await _select_distribution_artifact(session, version)
-    distribution_id = uuid.uuid4()
-    payload = _artifact_contract_payload(
-        distribution_id=distribution_id,
-        document=document,
-        version=version,
-        artifact=artifact,
-        dataset_key=dataset_key,
-    )
-    _append_distribution_audit(
-        payload,
-        action="distribution_create",
-        details={"target_dataset": dataset_key},
-    )
-    record = DistributionRecord(
-        id=distribution_id,
-        document_id=document.id,
-        document_version_id=version.id,
-        target_app="knowbase-app",
-        target_dataset=dataset_key,
-        content_hash=version.content_hash,
-        status="pending",
-        payload=payload,
-    )
-    session.add(record)
-    if dispatch:
-        # Sessions use autoflush=False. Persist the parent row inside this
-        # transaction before the outbox helper queries/adds a row whose
-        # aggregate_id has a foreign key to DistributionRecord. This is a
-        # flush, not a commit: both rows still succeed or roll back together.
-        await session.flush()
-        await ensure_distribution_dispatch_outbox(session, distribution_id=record.id)
-    await session.commit()
-    await session.refresh(record)
-    return record
-
-
-def _artifact_contract_payload(
-    *,
-    distribution_id: uuid.UUID,
-    document: InfoDocument,
-    version: InfoDocumentVersion,
-    artifact: RawArtifact,
-    dataset_key: str,
-) -> dict:
-    return {
-        "contract_version": 1,
-        "operation": "upsert",
-        "distribution_id": str(distribution_id),
-        "source_app": "knowfeed-app",
-        "source_document_id": str(document.id),
-        "source_document_version_id": str(version.id),
-        "artifact": {
-            "artifact_type": artifact.artifact_type,
-            "uri": f"s3://{artifact.bucket}/{quote(artifact.object_key, safe='/=-_.~')}",
-            "storage_version": artifact.version_id,
-            "sha256": artifact.sha256,
-            "size_bytes": artifact.size_bytes,
-            "content_type": artifact.content_type,
-        },
-        "dataset_key": dataset_key,
-        "idempotency_key": f"knowfeed-app:{version.id}:{dataset_key}:artifact-v1",
-        "correlation_id": str(distribution_id),
-        "causation_id": str(version.id),
-        "document": {
-            "title": version.title,
-            "canonical_url": version.source_url,
-            "content_hash": version.content_hash,
-            "source_name": document.source_name,
-            "published_at": document.published_at.isoformat()
-            if document.published_at
-            else None,
-            "metadata": document.metadata_json,
-        },
-    }
-
-
-async def _select_distribution_artifact(
-    session: AsyncSession, version: InfoDocumentVersion
-) -> RawArtifact:
-    artifact_id = version.clean_artifact_id or version.text_artifact_id
-    if artifact_id is None:
-        raise ArtifactNotDistributableError(
-            "document version has no clean markdown or text artifact"
-        )
-    artifact = await session.get(RawArtifact, artifact_id)
-    if artifact is None or artifact.document_version_id != version.id:
-        raise ArtifactNotDistributableError(
-            "document version artifact lineage is missing or inconsistent"
-        )
-    if artifact.storage_state != "available":
-        raise ArtifactNotDistributableError(
-            "document version artifact is not available"
-        )
-    if not artifact.version_id or artifact.version_id.lower() == "null":
-        raise ArtifactNotDistributableError(
-            "document version artifact is not backed by versioned S3 storage"
-        )
-    if artifact.artifact_type not in {"clean_markdown", "text_plain"}:
-        raise ArtifactNotDistributableError(
-            "document version artifact type is not distributable"
-        )
-    if artifact.size_bytes < 1 or artifact.size_bytes > 52_428_800:
-        raise ArtifactNotDistributableError(
-            "document version artifact size is outside contract"
-        )
-    if not re.fullmatch(r"[a-f0-9]{64}", artifact.sha256):
-        raise ArtifactNotDistributableError(
-            "document version artifact sha256 is invalid"
-        )
-    if artifact.content_type.split(";", 1)[0].strip().lower() not in {
-        "text/markdown",
-        "text/plain",
-    }:
-        raise ArtifactNotDistributableError(
-            "document version artifact content type is not distributable"
-        )
-    return artifact
-
-
 async def list_distributions(
     session: AsyncSession,
     *,
@@ -1219,23 +1033,6 @@ def _append_distribution_audit(
     payload["last_audit"] = entry
 
 
-def _knowledge_ingestion_payload(record: DistributionRecord) -> dict:
-    internal_keys = {
-        "status_history",
-        "last_status_update",
-        "retry_history",
-        "last_retry",
-        "audit_log",
-        "last_audit",
-    }
-    payload = {
-        key: value
-        for key, value in dict(record.payload or {}).items()
-        if key not in internal_keys
-    }
-    return payload
-
-
 async def update_distribution_status(
     session: AsyncSession,
     *,
@@ -1261,141 +1058,6 @@ async def update_distribution_status(
         last_error=last_error,
         metadata=metadata,
     )
-    await session.commit()
-    await session.refresh(record)
-    return record
-
-
-async def dispatch_distribution(
-    session: AsyncSession,
-    *,
-    distribution_id: uuid.UUID,
-) -> DistributionRecord:
-    record = (
-        await session.execute(
-            select(DistributionRecord)
-            .where(DistributionRecord.id == distribution_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if record is None:
-        raise ValueError(f"distribution not found: {distribution_id}")
-    if record.target_app != "knowbase-app":
-        raise ValueError(f"unsupported distribution target: {record.target_app}")
-    if record.status == "succeeded":
-        return record
-
-    record.status = "running"
-    record.last_error = None
-    record.payload = _distribution_status_payload(
-        existing=record.payload,
-        status="running",
-        last_error=None,
-        metadata={"target_app": record.target_app},
-    )
-    await session.commit()
-    await session.refresh(record)
-
-    await assert_execution_current(session)
-    try:
-        response = await get_knowbase_app_client().ingest_document(
-            _knowledge_ingestion_payload(record)
-        )
-    except KnowbaseAppNotConfiguredError as exc:
-        record.status = "pending"
-        record.last_error = str(exc)
-        record.payload = _distribution_status_payload(
-            existing=record.payload,
-            status="pending",
-            last_error=str(exc),
-            metadata={"skipped": True, "reason": "not_configured"},
-        )
-    except Exception as exc:
-        record.status = "failed"
-        record.last_error = str(exc)
-        record.payload = _distribution_status_payload(
-            existing=record.payload,
-            status="failed",
-            last_error=str(exc),
-            metadata={"target_app": record.target_app},
-        )
-    else:
-        record.status = "succeeded"
-        record.last_error = None
-        record.payload = _distribution_status_payload(
-            existing=record.payload,
-            status="succeeded",
-            last_error=None,
-            metadata={"target_app": record.target_app, "response": response},
-        )
-
-    await session.commit()
-    await session.refresh(record)
-    return record
-
-
-def _distribution_retry_payload(
-    existing: dict | None, *, previous_error: str | None
-) -> dict:
-    payload = dict(existing or {})
-    history = list(payload.get("retry_history") or [])
-    history.append(
-        {
-            "previous_error": previous_error,
-            "retried_at": _now().isoformat(),
-        }
-    )
-    payload["retry_history"] = history
-    payload["last_retry"] = history[-1]
-    _append_distribution_audit(
-        payload,
-        action="distribution_retry",
-        details={"previous_error": previous_error},
-    )
-    return payload
-
-
-async def retry_distribution(
-    session: AsyncSession, *, distribution_id: uuid.UUID
-) -> DistributionRecord:
-    record = (
-        await session.execute(
-            select(DistributionRecord)
-            .where(DistributionRecord.id == distribution_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if record is None:
-        raise ValueError(f"distribution not found: {distribution_id}")
-    if record.status != "failed":
-        raise ValueError("only failed distributions can be retried")
-    record.payload = _distribution_retry_payload(
-        record.payload, previous_error=record.last_error
-    )
-    record.status = "pending"
-    record.last_error = None
-    await ensure_distribution_dispatch_outbox(session, distribution_id=record.id)
-    await session.commit()
-    await session.refresh(record)
-    return record
-
-
-async def request_distribution_dispatch(
-    session: AsyncSession, *, distribution_id: uuid.UUID
-) -> DistributionRecord:
-    """Durably request delivery without treating immediate broker publish as truth."""
-    record = (
-        await session.execute(
-            select(DistributionRecord)
-            .where(DistributionRecord.id == distribution_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if record is None:
-        raise ValueError(f"distribution not found: {distribution_id}")
-    if record.status == "succeeded":
-        return record
-    await ensure_distribution_dispatch_outbox(session, distribution_id=record.id)
     await session.commit()
     await session.refresh(record)
     return record
@@ -1464,7 +1126,9 @@ async def _enqueue_index_document_version(
     )
 
 
-async def rebuild_search_index(session: AsyncSession, *, limit: int) -> dict:
+async def rebuild_search_index(
+    session: AsyncSession, *, limit: int, cursor: uuid.UUID | None = None
+) -> dict:
     search_index = get_info_search_index()
     result = {
         "enabled": search_index.enabled,
@@ -1475,21 +1139,27 @@ async def rebuild_search_index(session: AsyncSession, *, limit: int) -> dict:
         "skipped": 0,
         "failed": 0,
         "errors": [],
+        "next_cursor": None,
     }
     if not search_index.enabled:
         result["skipped"] = limit
         return result
-    version_ids = (
-        (
-            await session.execute(
-                select(InfoDocumentVersion.id)
-                .order_by(InfoDocumentVersion.created_at.desc())
-                .limit(limit)
-            )
+    versions = select(InfoDocumentVersion.id)
+    if cursor is not None:
+        last = await session.get(InfoDocumentVersion, cursor)
+        if last is None:
+            raise ValueError("unknown rebuild cursor")
+        versions = versions.where(
+            tuple_(InfoDocumentVersion.created_at, InfoDocumentVersion.id)
+            < (last.created_at, last.id)
         )
-        .scalars()
-        .all()
+    versions = versions.order_by(
+        InfoDocumentVersion.created_at.desc(), InfoDocumentVersion.id.desc()
     )
+    version_ids = list((await session.scalars(versions.limit(limit + 1))).all())
+    if len(version_ids) > limit:
+        version_ids.pop()
+        result["next_cursor"] = version_ids[-1]
     request_id = uuid.uuid4()
     for version_id in version_ids:
         await enqueue_task(
@@ -1832,13 +1502,23 @@ async def _apply_duplicate_metadata(
     candidates: list[dict] = []
     duplicate_state = "unique"
 
-    result = await session.execute(
+    others = (
         select(InfoDocument)
         .where(InfoDocument.id != document.id)
-        .order_by(InfoDocument.updated_at.desc())
-        .limit(200)
+        .order_by(InfoDocument.updated_at.desc(), InfoDocument.id.desc())
     )
-    for candidate in result.scalars():
+    exact = await session.scalars(
+        others.where(InfoDocument.content_hash == content_hash).limit(5)
+    )
+    matches = list(exact)
+    if len(matches) < 5:
+        nearby = await session.scalars(
+            others.where(
+                InfoDocument.content_hash.is_distinct_from(content_hash)
+            ).limit(200)
+        )
+        matches.extend(nearby)
+    for candidate in matches:
         match_type: str | None = None
         similarity: float | None = None
         if candidate.content_hash == content_hash:
@@ -1876,7 +1556,11 @@ async def _apply_duplicate_metadata(
     metadata = dict(document.metadata_json or {})
     metadata["content_fingerprint"] = fingerprint
     metadata["duplicate_state"] = duplicate_state
-    metadata["duplicate_candidates"] = candidates[:5]
+    metadata["duplicate_candidates"] = sorted(
+        candidates,
+        key=lambda c: (c["match_type"] == "exact_hash", c["similarity"]),
+        reverse=True,
+    )[:5]
     document.metadata_json = metadata
 
 
