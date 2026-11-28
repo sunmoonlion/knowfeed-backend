@@ -344,6 +344,10 @@ class SupplyOriginalDelivery(Base):
 
     __tablename__ = "supply_original_delivery"
 
+    source_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     original_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("supply_original.id"), nullable=False

@@ -298,3 +298,78 @@ async def test_legacy_delivery_with_same_key_keeps_both_messages():
         async with engine.begin() as c:
             await c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         await engine.dispose()
+
+
+async def test_older_and_unattributed_receipts_survive_without_publication():
+    engine, schema = await _schema(_upto(WEB)[:-1])
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                INSERT INTO supply_original(id,sha256,channel_id,channel_doc_id,source_url,media_type,
+                    size_bytes,object_key,meta,fetched_at,delivered_at,knowbase_material_id,knowbase_version_no)
+                SELECT gen_random_uuid(),repeat(n::text,64),CASE WHEN n<3 THEN 'cninfo' ELSE 'missing' END,
+                    'doc','https://example.test/doc','text/plain',1,'key','{}',now(),now()+n*interval '1 hour','material-'||n,n
+                FROM generate_series(1,3) n
+            """)
+            )
+            await connection.run_sync(_run, [WEB])
+            active = await connection.execute(
+                text(
+                    "SELECT knowbase_material_id,owner_subject FROM supply_original_delivery"
+                )
+            )
+            assert active.all() == [("material-2", "public:disclosure")]
+            detached = await connection.execute(
+                text(
+                    "SELECT material_id FROM migration_0022_original_receipt ORDER BY material_id"
+                )
+            )
+            assert detached.scalars().all() == ["material-1", "material-3"]
+            await connection.run_sync(_run, [WEB], "downgrade")
+            restored = await connection.execute(
+                text(
+                    "SELECT knowbase_material_id,knowbase_version_no FROM supply_original ORDER BY 1"
+                )
+            )
+            assert restored.all() == [
+                ("material-1", 1),
+                ("material-2", 2),
+                ("material-3", 3),
+            ]
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await engine.dispose()
+
+
+async def test_previously_imported_orphan_receipts_keep_all_identities_but_are_unavailable():
+    fix = next((ROOT / "alembic/versions").glob("*0027_quarantine*"))
+    engine, schema = await _schema(_upto(fix)[:-1])
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                WITH original AS (
+                    INSERT INTO supply_original(id,sha256,channel_id,channel_doc_id,source_url,media_type,
+                        size_bytes,object_key,meta,fetched_at)
+                    VALUES(gen_random_uuid(),repeat('a',64),'missing','doc','','text/plain',1,'key','{}',now())
+                    RETURNING id
+                )
+                INSERT INTO supply_original_delivery(id,original_id,channel_id,channel_doc_id,zone,
+                   owner_subject,knowbase_material_id,knowbase_version_no,readings,delivered_at)
+                SELECT gen_random_uuid(),id,'missing','doc-'||n,'disclosure','public:disclosure',
+                    'material-'||n,n,'[]',now() FROM original CROSS JOIN generate_series(1,2) n
+            """)
+            )
+            await connection.run_sync(_run, [fix])
+            rows = await connection.execute(
+                text(
+                    "SELECT knowbase_material_id,source_verified FROM supply_original_delivery ORDER BY 1"
+                )
+            )
+            assert rows.all() == [("material-1", False), ("material-2", False)]
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await engine.dispose()

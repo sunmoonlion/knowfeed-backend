@@ -674,6 +674,7 @@ class SqlSupplyRepository:
                         SupplyOriginalDelivery.channel_id == channel_id,
                         SupplyOriginalDelivery.channel_doc_id == channel_doc_id,
                         SupplyOriginalDelivery.zone == "disclosure",
+                        SupplyOriginalDelivery.source_verified.is_(True),
                         SupplyOriginalDelivery.owner_subject == "public:disclosure",
                     )
                     .order_by(SupplyOriginalDelivery.delivered_at.desc())
@@ -811,6 +812,7 @@ class SqlSupplyRepository:
                     stmt.on_conflict_do_update(
                         constraint="uq_supply_original_delivery",
                         set_={
+                            "source_verified": True,
                             "original_id": row.id,
                             "knowbase_material_id": d.knowbase_material_id,
                             "knowbase_version_no": d.knowbase_version_no,
