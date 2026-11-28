@@ -111,6 +111,7 @@ async def test_register_trial_and_review_with_a_record_of_who_and_why(db):
     assert await desk.trials.run(trial.id) == "ok"
     assert await desk.trials.run(trial.id) == "skipped"
     _, _, trials = await desk.catalog.detail("sse")
+    assert await desk.catalog.approval_problem("sse", trials[0]) is None
     assert trials[0].listed[0]["title"] == "五粮液2025年年度报告"
     assert trials[0].fetched["size_bytes"] > 0 and trials[0].fetched["sha256"]
 
@@ -127,6 +128,9 @@ async def test_register_trial_and_review_with_a_record_of_who_and_why(db):
         409,
         "trial_outdated",
     )
+    assert (
+        await desk.catalog.approval_problem("sse", trials[0])
+    ).code == "trial_outdated"
     desk.tick(seconds=1)
     again = await desk.catalog.request_trial("sse", KEY, actor="op-2")
     await desk.trials.run(again.id)
@@ -403,7 +407,14 @@ async def test_queue_shows_jobs_attempts_and_requeues_waiting_ones(db):
     ]
     jobs = await desk.monitor.jobs(channel_id="cninfo", status="waiting", limit=10)
     assert [(j["job_id"], j["waiting_items"]) for j in jobs] == [(job_id, 1)]
+    assert (
+        await desk.monitor.jobs(
+            channel_id="cninfo", status="waiting", limit=1, offset=1
+        )
+        == []
+    )
     detail = await desk.monitor.job(job_id)
+    assert detail["can_requeue"]
     assert [a["outcome"] for a in detail["attempt_list"]] == ["retry"]
     requeued = await desk.monitor.requeue(job_id, actor="op-9")
     assert requeued["status"] == "queued"
@@ -520,3 +531,13 @@ async def test_overlapping_channel_edits_keep_committed_limits_and_audit(db):
     assert latest.name == REG.name and latest.daily_cap == 300
     events = await desk.repo.events(channel.id, limit=10)
     assert [e.actor for e in events if e.action == "update"] == ["b"]
+
+
+def test_relative_move_in_large_catalog_preserves_every_other_channel():
+    from app.domain.supply.catalog import ordered_channels
+
+    channels = [f"channel-{n}" for n in range(501)]
+    expected = channels[:499] + [channels[500], channels[499]]
+    assert ordered_channels(channels, [channels[500]], channels[499], False) == expected
+    assert ordered_channels(expected, [channels[500]], channels[499], False) == expected
+    assert ordered_channels(expected, [channels[500]], channels[499], True) == channels

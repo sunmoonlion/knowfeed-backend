@@ -249,8 +249,13 @@ class CatalogRepository(Protocol):
         ...
 
     async def reorder(
-        self, priorities: dict[str, int], events: list[ChannelEvent], at: datetime
-    ) -> None: ...
+        self,
+        channel_ids: list[str],
+        neighbor: str | None,
+        after: bool,
+        actor: str,
+        at: datetime,
+    ) -> list[Channel]: ...
 
     async def events(self, channel_id: str, *, limit: int) -> list[ChannelEvent]: ...
 
@@ -300,10 +305,10 @@ class MonitorRepository(Protocol):
     async def queue(self, since: datetime) -> dict[str, object]: ...
 
     async def jobs(
-        self, *, channel_id: str | None, status: str | None, limit: int
+        self, *, channel_id: str | None, status: str | None, limit: int, offset: int = 0
     ) -> list[dict[str, object]]: ...
 
-    async def job(self, job_id: str) -> dict[str, object] | None: ...
+    async def job(self, job_id: str, at: datetime) -> dict[str, object] | None: ...
 
     async def requeue(self, job_id: str, actor: str, at: datetime) -> bool:
         """回能不能重排：在跑的只有卡住了（超过尝试时限、或投递丢了）才重排。"""

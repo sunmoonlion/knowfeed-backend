@@ -130,6 +130,7 @@ class ChannelListRead(BaseModel):
 
 
 class ChannelDetailRead(BaseModel):
+    trial_current: bool
     channel: ChannelRead
     events: list[EventRead]
     trials: list[TrialRead]
@@ -259,6 +260,14 @@ class OrderIn(BaseModel):
     channel_ids: list[str] = Field(min_length=1, max_length=500)
 
 
+class RelativeOrderIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channel_id: str = Field(min_length=1, max_length=40)
+    neighbor: str = Field(min_length=1, max_length=40)
+    placement: Literal["before", "after"]
+
+
 class TrialIn(BaseModel):
     """试采的样例：目录型给描述（主体、类型、期间，词表同 knowbase）；通用网页、订阅源给
     这个网站上的样例网址；站内搜索给样例话题。"""
@@ -314,12 +323,21 @@ async def register_channel(
 
 @router.post("/channels/order", response_model=ChannelListRead)
 async def reorder_channels(
-    payload: OrderIn,
+    payload: OrderIn | RelativeOrderIn,
     principal: Admin,
     catalog: ChannelCatalog = Depends(get_catalog),
 ):
     channels = await _call(
-        lambda: catalog.reorder(payload.channel_ids, actor=actor_of(principal))
+        lambda: (
+            catalog.reorder(payload.channel_ids, actor=actor_of(principal))
+            if isinstance(payload, OrderIn)
+            else catalog.reorder(
+                [payload.channel_id],
+                neighbor=payload.neighbor,
+                after=payload.placement == "after",
+                actor=actor_of(principal),
+            )
+        )
     )
     return ChannelListRead(
         items=[_channel(c) for c in channels],
@@ -334,6 +352,10 @@ async def channel_detail(
 ):
     channel, events, trials = await _call(lambda: catalog.detail(channel_id))
     return ChannelDetailRead(
+        trial_current=await catalog.approval_problem(
+            channel_id, trials[0] if trials else None
+        )
+        is None,
         channel=_channel(channel),
         events=[_event(e) for e in events],
         trials=[_trial(t) for t in trials],
@@ -547,6 +569,7 @@ class AttemptRead(BaseModel):
 
 
 class JobDetailRead(JobRead):
+    can_requeue: bool
     channel_status: str
     attempt_list: list[AttemptRead]
 
@@ -568,9 +591,12 @@ async def jobs(
         Query(alias="status"),
     ] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
     monitor: SupplyMonitor = Depends(get_monitor),
 ):
-    rows = await monitor.jobs(channel_id=channel_id, status=job_status, limit=limit)
+    rows = await monitor.jobs(
+        channel_id=channel_id, status=job_status, limit=limit, offset=offset
+    )
     return JobsRead(items=[JobRead(**row) for row in rows])  # type: ignore[arg-type]
 
 

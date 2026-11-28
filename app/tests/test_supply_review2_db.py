@@ -242,8 +242,10 @@ async def test_6_only_the_worker_holding_the_dispatch_token_runs_the_job(db):
     assert attempt is not None
     assert await w.runner.run(job, token) == "skipped"
     # 手动重排只对卡住的在跑生效
+    assert not (await w.desk.monitor.job(job))["can_requeue"]
     await refused(w.desk.monitor.requeue(job, actor="op"), 409, "job_still_running")
     w.clock.now += timedelta(hours=3)
+    assert (await w.desk.monitor.job(job))["can_requeue"]
     assert (await w.desk.monitor.requeue(job, actor="op"))["status"] == "queued"
     assert (
         await sql(db, "SELECT dispatch_token FROM supply_job WHERE id = :j", j=job)

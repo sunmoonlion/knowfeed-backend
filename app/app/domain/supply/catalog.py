@@ -36,6 +36,22 @@ MAX_RATE_PER_MINUTE = 600
 MAX_DAILY_CAP = 100_000
 MAX_RUNNING = 10  # 同时最多跑几个作业的上限（出站是家庭宽带，不宜多开）
 
+
+def ordered_channels(
+    current: list[str], first: list[str], neighbor: str | None, after: bool
+) -> list[str]:
+    chosen = set(first)
+    if not chosen.issubset(current) or len(chosen) != len(first):
+        raise refused("order_invalid", "list each existing channel once")
+    rest = [channel for channel in current if channel not in chosen]
+    if neighbor is None:
+        return [*first, *rest]
+    if len(first) != 1 or neighbor not in rest:
+        raise refused("order_invalid", "choose two distinct existing channels")
+    index = rest.index(neighbor) + int(after)
+    return [*rest[:index], *first, *rest[index:]]
+
+
 StatusAction = Literal["pause", "resume", "disable", "enable"]
 # 在用、暂停、停用之间怎么走；停用后再启用要审过
 _STATUS_MOVES: dict[str, dict[str, str]] = {

@@ -40,14 +40,17 @@ class SupplyMonitor:
         return await self.repo.queue(self.now() - DAY)
 
     async def jobs(
-        self, *, channel_id: str | None, status: str | None, limit: int
+        self, *, channel_id: str | None, status: str | None, limit: int, offset: int = 0
     ) -> list[dict[str, object]]:
         return await self.repo.jobs(
-            channel_id=channel_id, status=status, limit=max(1, min(limit, 200))
+            channel_id=channel_id,
+            status=status,
+            limit=max(1, min(limit, 200)),
+            offset=max(0, offset),
         )
 
     async def job(self, job_id: str) -> dict[str, object]:
-        found = await self.repo.job(job_id)
+        found = await self.repo.job(job_id, self.now())
         if found is None:
             raise SupplyError(404, "job_not_found", "no such job")
         return found
