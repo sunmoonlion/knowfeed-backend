@@ -36,18 +36,29 @@ class SupplyRepository(Protocol):
     async def item(self, item_id: str) -> tuple[DemandItem, Demand] | None: ...
 
     async def claim_submission(
-        self, owner: str, key: str, digest: str, at: datetime
+        self, owner: str, key: str, digest: str, at: datetime, lease: str
     ) -> dict[str, object] | None: ...
 
     async def save_submission_progress(
-        self, owner: str, key: str, progress: dict[str, object]
+        self, owner: str, key: str, progress: dict[str, object], lease: str
     ) -> None: ...
 
     async def finish_submission(
-        self, owner: str, key: str, demand_id: str | None, result: dict[str, object]
+        self,
+        owner: str,
+        key: str,
+        demand_id: str | None,
+        result: dict[str, object],
+        lease: str,
     ) -> None: ...
 
-    async def drop_submission(self, owner: str, key: str) -> None: ...
+    async def drop_submission(
+        self, owner: str, key: str, lease: str, *, keep_progress: bool = False
+    ) -> None: ...
+
+    async def claim_search_pick(
+        self, owner: str, key: str, lease: str, search_id: str, at: datetime
+    ) -> bool: ...
 
     async def demands_of(
         self, owner: str, limit: int

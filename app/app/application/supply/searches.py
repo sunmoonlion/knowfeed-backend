@@ -201,8 +201,9 @@ class SearchService:
             follow_links,
             deadline,
         )
+        lease = str(uuid.uuid4())
         prior = await self.supply.claim_submission(
-            owner, idempotency_key, digest, self.now()
+            owner, idempotency_key, digest, self.now(), lease
         )
         resumed_confirmation: dict[str, object] | None = None
         if prior is not None:
@@ -229,11 +230,10 @@ class SearchService:
                 assert demand is not None
                 return demand, await self.supply.items_of(demand.id), True
         if resumed_confirmation is None:
-            if search.status != "ready":
-                await self.supply.drop_submission(owner, idempotency_key)
-                raise SupplyError(409, "search_not_ready", "no candidates to pick now")
-            if not await self.repo.claim_search_pick(search.id, owner):
-                await self.supply.drop_submission(owner, idempotency_key)
+            if not await self.supply.claim_search_pick(
+                owner, idempotency_key, lease, search.id, self.now()
+            ):
+                await self.supply.drop_submission(owner, idempotency_key, lease)
                 raise SupplyError(409, "search_not_ready", "no candidates to pick now")
         confirmed_saved = resumed_confirmation is not None
         try:
@@ -306,7 +306,7 @@ class SearchService:
                         supply={},
                     )
                     await self.supply.save_submission_progress(
-                        owner, idempotency_key, {"confirmed": confirmation}
+                        owner, idempotency_key, {"confirmed": confirmation}, lease
                     )
                     confirmed_saved = True
                 confirmed_items = confirmation.get("items")
@@ -347,13 +347,13 @@ class SearchService:
                     deadline=deadline,
                 )
         except Exception:
-            if not confirmed_saved:
-                await self.repo.restore_search_ready(search.id)
-                await self.supply.drop_submission(owner, idempotency_key)
+            await self.supply.drop_submission(
+                owner, idempotency_key, lease, keep_progress=confirmed_saved
+            )
             raise
         demand, made_items, _ = made
         await self.supply.finish_submission(
-            owner, idempotency_key, demand.id, {"picked": True}
+            owner, idempotency_key, demand.id, {"picked": True}, lease
         )
         return demand, made_items, False
 

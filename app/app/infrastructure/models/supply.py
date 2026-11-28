@@ -537,6 +537,7 @@ class SupplyWebSubmission(Base):
     owner_subject: Mapped[str] = mapped_column(String(255), primary_key=True)
     idempotency_key: Mapped[str] = mapped_column(String(128), primary_key=True)
     digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    lease: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     demand_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     result: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(

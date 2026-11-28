@@ -791,34 +791,6 @@ class SqlSubscriptionRepository:
                 .values(status="ended")
             )
 
-    async def claim_search_pick(self, search_id: str, owner: str) -> bool:
-        """勾选候选前原子抢占 `status = 'ready' -> 'ended'`（三审第 8 条）。"""
-        key = _uuid(search_id)
-        if key is None:
-            return False
-        async with self._sessions()() as session, session.begin():
-            result = await session.execute(
-                update(SupplySearch)
-                .where(
-                    SupplySearch.id == key,
-                    SupplySearch.owner_subject == owner,
-                    SupplySearch.status == "ready",
-                )
-                .values(status="ended")
-            )
-            return bool(cast(CursorResult, result).rowcount)
-
-    async def restore_search_ready(self, search_id: str) -> None:
-        key = _uuid(search_id)
-        if key is None:
-            return
-        async with self._sessions()() as session, session.begin():
-            await session.execute(
-                update(SupplySearch)
-                .where(SupplySearch.id == key, SupplySearch.status == "ended")
-                .values(status="ready")
-            )
-
     async def expire_searches(self, now: datetime) -> int:
         """候选出了 7 天没人勾：作废（0045 第 2.5 节）。同时巡检卡在 `searching` 的搜索：
         其下挂在非 active/approved 渠道上的 search 作业转失败，已无未完 search 作业的收口为

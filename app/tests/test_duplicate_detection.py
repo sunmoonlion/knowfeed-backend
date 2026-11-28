@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from typing import Any, cast
 from uuid import UUID
 
@@ -48,16 +49,10 @@ async def test_apply_duplicate_metadata_records_exact_and_near_candidates() -> N
         metadata_json={"content_fingerprint": _content_fingerprint(near_text)},
     )
 
-    class Result:
-        def scalars(self) -> list[Any]:
-            return [exact, near]
-
-    class Session:
-        async def execute(self, _statement: object) -> Result:
-            return Result()
+    session = SimpleNamespace(scalars=AsyncMock(side_effect=[[exact], [near]]))
 
     await _apply_duplicate_metadata(
-        session=cast(Any, Session()),
+        session=cast(Any, session),
         document=cast(Any, current),
         content_hash=_hash_text(same_text),
         text=same_text,

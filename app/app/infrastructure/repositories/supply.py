@@ -243,7 +243,7 @@ class SqlSupplyRepository:
             return _demand(row) if row is not None else None
 
     async def claim_submission(
-        self, owner: str, key: str, digest: str, at: datetime
+        self, owner: str, key: str, digest: str, at: datetime, lease: str
     ) -> dict[str, object] | None:
         """web端一次提交先占位（二审第 12 条、三审第 8 条）：占到了回 None；这个（用户，钥匙）
         早有了就回那一条（摘要、需求单编号、结果，结果为空是还在办）。若前一次进程崩溃留下半截记录
@@ -255,6 +255,7 @@ class SqlSupplyRepository:
                     owner_subject=owner,
                     idempotency_key=key,
                     digest=digest,
+                    lease=uuid.UUID(lease),
                     created_at=at,
                 )
                 .on_conflict_do_nothing()
@@ -268,62 +269,96 @@ class SqlSupplyRepository:
             assert row is not None
             in_flight = row.result is None
             has_pending = isinstance(row.result, dict) and "_pending" in row.result
-            if (in_flight and row.created_at <= at - SUBMISSION_TTL) or has_pending:
-                if row.digest == digest:
+            if in_flight or has_pending:
+                expired = row.created_at <= at - SUBMISSION_TTL
+                if (expired or (has_pending and row.lease is None)) and (
+                    row.digest == digest or in_flight
+                ):
+                    row.lease = uuid.UUID(lease)
                     row.created_at = at
-                    if row.result is None:
-                        return None
-                    return {
-                        "digest": row.digest,
-                        "demand_id": None,
-                        "result": None,
-                        "resumed": dict(row.result),
-                    }
-                if row.result is None:
                     row.digest = digest
-                    row.created_at = at
-                    return None
+                    if in_flight:
+                        return None
+                    return {"digest": digest, "resumed": dict(row.result)}
+                return {"digest": row.digest, "result": None, "demand_id": None}
             return {
                 "digest": row.digest,
                 "demand_id": str(row.demand_id) if row.demand_id else None,
                 "result": None if in_flight else row.result,
             }
 
-    async def save_submission_progress(
-        self, owner: str, key: str, progress: dict[str, object]
-    ) -> None:
-        """记下已向 knowbase 留下的确认单编号：若进程在落库前崩溃，超时后同键重试直接接着用。"""
-        async with self._sessions()() as session, session.begin():
-            await session.execute(
-                update(SupplyWebSubmission)
-                .where(
-                    SupplyWebSubmission.owner_subject == owner,
-                    SupplyWebSubmission.idempotency_key == key,
-                )
-                .values(result={"_pending": True, **progress})
+    async def _owned_submission(
+        self, session: AsyncSession, owner: str, key: str, lease: str
+    ) -> SupplyWebSubmission:
+        row = await session.get(SupplyWebSubmission, (owner, key), with_for_update=True)
+        if row is None or row.lease != uuid.UUID(lease):
+            raise SupplyError(
+                409, "submission_lease_lost", "this submission has been taken over"
             )
+        return row
+
+    async def claim_search_pick(
+        self, owner: str, key: str, lease: str, search_id: str, at: datetime
+    ) -> bool:
+        async with self._sessions()() as session, session.begin():
+            submission = await self._owned_submission(session, owner, key, lease)
+            if (submission.result or {}).get("search_id") == search_id:
+                return True
+            row = await session.get(
+                SupplySearch, uuid.UUID(search_id), with_for_update=True
+            )
+            if (
+                row is None
+                or row.owner_subject != owner
+                or row.status != "ready"
+                or (row.expires_at and row.expires_at <= at)
+            ):
+                return False
+            row.status = "ended"
+            submission.result = {"_pending": True, "search_id": search_id}
+            return True
+
+    async def save_submission_progress(
+        self, owner: str, key: str, progress: dict[str, object], lease: str
+    ) -> None:
+        async with self._sessions()() as session, session.begin():
+            row = await self._owned_submission(session, owner, key, lease)
+            row.result = {**(row.result or {}), "_pending": True, **progress}
 
     async def finish_submission(
-        self, owner: str, key: str, demand_id: str | None, result: dict[str, object]
+        self,
+        owner: str,
+        key: str,
+        demand_id: str | None,
+        result: dict[str, object],
+        lease: str,
     ) -> None:
         async with self._sessions()() as session, session.begin():
-            await session.execute(
-                update(SupplyWebSubmission)
-                .where(
-                    SupplyWebSubmission.owner_subject == owner,
-                    SupplyWebSubmission.idempotency_key == key,
-                )
-                .values(
-                    demand_id=uuid.UUID(demand_id) if demand_id else None, result=result
-                )
-            )
+            row = await self._owned_submission(session, owner, key, lease)
+            row.demand_id = uuid.UUID(demand_id) if demand_id else None
+            row.result = result
+            row.lease = None
 
-    async def drop_submission(self, owner: str, key: str) -> None:
-        """没办成（knowbase 拒了、核不过）：放开这个钥匙，本人改了再提可以用回它。"""
+    async def drop_submission(
+        self, owner: str, key: str, lease: str, *, keep_progress: bool = False
+    ) -> None:
         async with self._sessions()() as session, session.begin():
-            row = await session.get(SupplyWebSubmission, (owner, key))
-            if row is not None and (row.result is None or "_pending" in row.result):
-                await session.delete(row)
+            row = await self._owned_submission(session, owner, key, lease)
+            if keep_progress:
+                row.lease = None
+                return
+            search_id = (row.result or {}).get("search_id")
+            if search_id:
+                await session.execute(
+                    update(SupplySearch)
+                    .where(
+                        SupplySearch.id == uuid.UUID(search_id),
+                        SupplySearch.owner_subject == owner,
+                        SupplySearch.status == "ended",
+                    )
+                    .values(status="ready")
+                )
+            await session.delete(row)
 
     async def item(self, item_id: str) -> tuple[DemandItem, Demand] | None:
         try:
