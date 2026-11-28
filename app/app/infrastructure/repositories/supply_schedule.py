@@ -21,7 +21,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import cast
 
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -53,7 +53,7 @@ from app.infrastructure.repositories.supply import JOB_TOPIC, OPEN_JOB, still_wa
 
 DISPATCH_LOCK = "knowfeed.supply.dispatch"
 RATE_LOCK = "knowfeed.supply.rate"
-LOOK_AHEAD = 200  # 每条队列每轮最多看前面几个作业
+ORPHAN_BATCH = 200
 
 
 class SqlScheduleRepository:
@@ -293,20 +293,53 @@ async def _fill(
     session: AsyncSession, queue: str, slots: int, now: datetime
 ) -> list[str]:
     """一条队列补 `slots` 个：先靠前的档，同档按用户轮流（`schedule.pick`）。"""
+    # Keep the earliest eligible jobs for each owner in each tier. A long queue
+    # for one owner must not hide another owner before the round-robin selection.
+    waiting = (
+        select(SupplyDemandItem.job_id, SupplyDemand.owner_subject)
+        .join(SupplyDemand, SupplyDemand.id == SupplyDemandItem.demand_id)
+        .where(still_waiting())
+        .distinct()
+        .subquery()
+    )
+    owner = case(
+        (SupplyJob.kind == "fetch", waiting.c.owner_subject),
+        else_=func.coalesce(SupplyJob.payload["owner"].astext, ""),
+    )
+    eligible = (
+        SupplyJob.channel_id == queue,
+        SupplyJob.status.in_(("queued", "waiting")),
+        or_(SupplyJob.not_before.is_(None), SupplyJob.not_before <= now),
+    )
+    ranked = (
+        select(
+            SupplyJob.id,
+            owner.label("owner"),
+            func.row_number()
+            .over(
+                partition_by=(SupplyJob.tier, owner),
+                order_by=(SupplyJob.created_at, SupplyJob.id),
+            )
+            .label("position"),
+        )
+        .outerjoin(
+            waiting, and_(SupplyJob.kind == "fetch", waiting.c.job_id == SupplyJob.id)
+        )
+        .where(*eligible)
+        .subquery()
+    )
+    candidates = select(ranked.c.id).where(
+        ranked.c.position <= case((ranked.c.owner.is_(None), ORPHAN_BATCH), else_=slots)
+    )
     jobs = list(
         (
-            await session.execute(
+            await session.scalars(
                 select(SupplyJob)
-                .where(
-                    SupplyJob.channel_id == queue,
-                    SupplyJob.status.in_(("queued", "waiting")),
-                    or_(SupplyJob.not_before.is_(None), SupplyJob.not_before <= now),
-                )
-                .order_by(SupplyJob.tier, SupplyJob.created_at)
-                .limit(LOOK_AHEAD)
+                .where(*eligible, SupplyJob.id.in_(candidates))
+                .order_by(SupplyJob.id)
                 .with_for_update(skip_locked=True)
             )
-        ).scalars()
+        ).all()
     )
     if not jobs:
         return []

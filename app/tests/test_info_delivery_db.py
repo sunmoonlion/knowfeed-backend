@@ -100,44 +100,59 @@ async def test_index_intent_failure_does_not_leave_a_committed_version(db, monke
     assert await sql(db, "SELECT count(*) FROM crawl_job") == 0
 
 
-async def test_distribution_retries_preserve_remote_business_identity(db, monkeypatch):
+async def historical_distribution(session, version):
+    from app.infrastructure.models.info import DistributionRecord
+
+    record = DistributionRecord(
+        document_id=version.document_id,
+        document_version_id=version.id,
+        target_app="knowbase-app",
+        target_dataset="default",
+        content_hash=version.content_hash,
+        status="pending",
+        payload={},
+    )
+    session.add(record)
+    await session.commit()
+    return record
+
+
+@pytest.mark.parametrize("prefix", ["info", "knowfeed"])
+async def test_pending_distribution_is_retired_without_redelivery(
+    db, monkeypatch, prefix
+):
+    from fastapi import HTTPException
+
     from app.infrastructure.messaging.delivery_handlers import get_delivery_handlers
-    from app.infrastructure.messaging.durable_tasks import DurableTasks
+    from app.infrastructure.messaging.durable_tasks import DurableTasks, enqueue_task
+    from app.interfaces.endpoints.info_routes import retired_distribution_action
 
     async with db() as s:
-        version = await upload(s, monkeypatch)
-        record = await service.create_knowledge_distribution(
-            s, document_version_id=version.id, dispatch=True
+        record = await historical_distribution(s, await upload(s, monkeypatch))
+        topic = f"{prefix}.distribution.dispatch.v1"
+        await enqueue_task(
+            s,
+            topic=topic,
+            key=str(record.id),
+            payload={"distribution_id": str(record.id)},
+            deduplication_key=str(record.id),
         )
-        record_id = record.id
+        await s.commit()
     message_id = await sql(
-        db,
-        "SELECT id FROM outbox_message WHERE topic='knowfeed.distribution.dispatch.v1'",
+        db, "SELECT id FROM outbox_message WHERE topic=:topic", topic=topic
     )
-    calls = []
-
-    class Client:
-        async def ingest_document(self, payload):
-            calls.append(payload)
-            if len(calls) == 1:
-                raise ConnectionError("response lost after remote accept")
-            return {"id": "same-remote-ingestion"}
-
-    monkeypatch.setattr(service, "get_knowbase_app_client", Client)
     runtime = DurableTasks(db, handlers=get_delivery_handlers())
-    with pytest.raises(RuntimeError, match="not_acknowledged"):
-        await runtime.consume(message_id)
-    assert await sql(db, "SELECT count(*) FROM inbox_message") == 0
     assert await runtime.consume(message_id)
-    assert calls[0] == calls[1]
-    assert await runtime.consume(message_id) is False
-    assert len(calls) == 2
+    assert not await runtime.consume(message_id)
     assert (
         await sql(
-            db, "SELECT status FROM distribution_record WHERE id=:id", id=record_id
+            db, "SELECT status FROM distribution_record WHERE id=:id", id=record.id
         )
-        == "succeeded"
+        == "cancelled"
     )
+    with pytest.raises(HTTPException) as denied:
+        await retired_distribution_action(record.id)
+    assert denied.value.status_code == 410
 
 
 async def test_duplicate_crawl_after_terminal_commit_does_not_fetch_again(
@@ -347,9 +362,7 @@ async def test_legacy_migration_preserves_id_and_completed_receipt(db, monkeypat
     await migrate(module.downgrade)
     async with db() as s:
         version = await upload(s, monkeypatch)
-        record = await service.create_knowledge_distribution(
-            s, document_version_id=version.id, dispatch=False
-        )
+        record = await historical_distribution(s, version)
         message_id = uuid.uuid4()
         await s.execute(
             text("""

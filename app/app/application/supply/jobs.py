@@ -873,6 +873,7 @@ class JobRunner:
                         delivered_at=now,
                     )
                 ],
+                restore=lambda key: self.objects.put(key, content, media_type),
             )
             part, done = self._receipt(entry, original, material_id, version_no, done)
             return {i.id: part for i, _ in waiting}, done
@@ -1010,6 +1011,7 @@ class JobRunner:
             now,
             now + RETENTION,
             deliveries,
+            restore=lambda key: self.objects.put(key, content, media_type),
         )
         parts: dict[str, dict[str, object]] = {}
         all_done: set[str] | None = None
@@ -1258,16 +1260,8 @@ class JobRunner:
         """原件一个字节不改先存下，按摘要去重，记出处（0045 第 3.4 节）。没交付成的从取到时
         起留 30 天（同交付后的留存期，0045 第 3.4 节没另写）；交付成了从交付时重新算。"""
         sha = hashlib.sha256(content).hexdigest()
-        found = await self.repo.find_original(sha)
         key = f"supply/originals/{sha[:2]}/{sha}"
-        if found is not None:
-            if found.purged_at is not None:
-                # 以前那份留满 30 天删了内容，这次又取到同一份：内容放回去，再从头留 30 天
-                await self.objects.put(found.object_key, content, media_type)
-                await self.repo.revive_original(found.id, self.now() + RETENTION)
-            return found
-        await self.objects.put(key, content, media_type)
-        return await self.repo.save_original(
+        return await self.repo.keep_original(
             Original(
                 id=self.new_id(),
                 sha256=sha,
@@ -1288,6 +1282,7 @@ class JobRunner:
                 else None,
                 "revised": entry.revised,
             },
+            lambda key: self.objects.put(key, content, media_type),
         )
 
     async def _settle_waiting(self, job_id: str, status: str, *, reason: str) -> None:

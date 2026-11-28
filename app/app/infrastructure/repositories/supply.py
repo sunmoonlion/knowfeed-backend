@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -657,16 +657,6 @@ class SqlSupplyRepository:
             [i.id for i in items], "cancelled", at, reason=reason
         )
 
-    async def revive_original(self, original_id: str, purge_after: datetime) -> None:
-        """内容放回去了：删除记录清掉，到期时间先按这次取到时算（交付成了再从交付时
-        算）；交付一直没成的也不会永远留着（独立审第 13 条）。"""
-        async with self._sessions()() as session, session.begin():
-            await session.execute(
-                update(SupplyOriginal)
-                .where(SupplyOriginal.id == uuid.UUID(original_id))
-                .values(purged_at=None, purge_after=purge_after)
-            )
-
     async def delivered_original(
         self, channel_id: str, channel_doc_id: str
     ) -> tuple[Original, OriginalDelivery] | None:
@@ -726,43 +716,53 @@ class SqlSupplyRepository:
                     SupplyOriginal.channel_id == channel,
                     SupplyOriginal.channel_doc_id == query,
                     SupplyOriginal.purged_at.is_(None),
+                    SupplyOriginal.purge_pending.is_(False),
                 )
                 .order_by(SupplyOriginal.fetched_at.desc())
                 .limit(1)
             )
             return _original(row) if row is not None else None
 
-    async def find_original(self, sha256: str) -> Original | None:
-        async with self._sessions()() as session:
-            row = await session.scalar(
-                select(SupplyOriginal).where(SupplyOriginal.sha256 == sha256)
-            )
-            return _original(row) if row is not None else None
-
-    async def save_original(
-        self, original: Original, meta: dict[str, object]
+    async def keep_original(
+        self,
+        original: Original,
+        meta: dict[str, object],
+        write: Callable[[str], Awaitable[None]],
     ) -> Original:
         async with self._sessions()() as session, session.begin():
-            existing = await session.scalar(
-                select(SupplyOriginal).where(SupplyOriginal.sha256 == original.sha256)
+            created = await session.scalar(
+                insert(SupplyOriginal)
+                .values(
+                    id=uuid.UUID(original.id),
+                    sha256=original.sha256,
+                    channel_id=original.channel_id,
+                    channel_doc_id=original.channel_doc_id,
+                    source_url=original.source_url,
+                    media_type=original.media_type,
+                    size_bytes=original.size_bytes,
+                    object_key=original.object_key,
+                    meta=meta,
+                    fetched_at=original.fetched_at,
+                    purge_after=original.purge_after,
+                )
+                .on_conflict_do_nothing(index_elements=["sha256"])
+                .returning(SupplyOriginal.id)
             )
-            if existing is not None:
-                return _original(existing)
-            row = SupplyOriginal(
-                id=uuid.UUID(original.id),
-                sha256=original.sha256,
-                channel_id=original.channel_id,
-                channel_doc_id=original.channel_doc_id,
-                source_url=original.source_url,
-                media_type=original.media_type,
-                size_bytes=original.size_bytes,
-                object_key=original.object_key,
-                meta=dict(meta),
-                fetched_at=original.fetched_at,
-                purge_after=original.purge_after,
-            )
-            session.add(row)
-            await session.flush()
+            row = (
+                await session.scalars(
+                    select(SupplyOriginal)
+                    .where(SupplyOriginal.sha256 == original.sha256)
+                    .with_for_update()
+                )
+            ).one()
+            if created or row.purge_pending or row.purged_at is not None:
+                await write(row.object_key)
+            row.purge_pending = False
+            row.purged_at = None
+            if original.purge_after and (
+                not row.purge_after or original.purge_after > row.purge_after
+            ):
+                row.purge_after = original.purge_after
             return _original(row)
 
     async def mark_delivered(
@@ -772,6 +772,7 @@ class SqlSupplyRepository:
         purge_after: datetime,
         deliveries: Sequence[OriginalDelivery] | None = None,
         *,
+        restore: Callable[[str], Awaitable[None]],
         channel_id: str | None = None,
         channel_doc_id: str | None = None,
         zone: str = "disclosure",
@@ -784,8 +785,13 @@ class SqlSupplyRepository:
             )
             if row is None:
                 return
-            row.delivered_at = at
-            row.purge_after = purge_after
+            if row.purge_pending or row.purged_at is not None:
+                await restore(row.object_key)
+                row.purge_pending = False
+                row.purged_at = None
+            row.delivered_at = max(at, row.delivered_at) if row.delivered_at else at
+            if row.purge_after is None or purge_after > row.purge_after:
+                row.purge_after = purge_after
             cid = channel_id or row.channel_id
             doc_id = channel_doc_id or row.channel_doc_id
             for d in deliveries or []:

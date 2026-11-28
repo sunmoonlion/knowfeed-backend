@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
@@ -165,10 +165,11 @@ class SupplyRepository(Protocol):
         """A fetched response, even if downstream delivery has not succeeded."""
         ...
 
-    async def find_original(self, sha256: str) -> Original | None: ...
-
-    async def save_original(
-        self, original: Original, meta: dict[str, object]
+    async def keep_original(
+        self,
+        original: Original,
+        meta: dict[str, object],
+        write: Callable[[str], Awaitable[None]],
     ) -> Original: ...
 
     async def mark_delivered(
@@ -178,17 +179,13 @@ class SupplyRepository(Protocol):
         purge_after: datetime,
         deliveries: Sequence[OriginalDelivery] | None = None,
         *,
+        restore: Callable[[str], Awaitable[None]],
         channel_id: str | None = None,
         channel_doc_id: str | None = None,
         zone: str = "disclosure",
     ) -> None: ...
 
     async def cancel_items(self, demand_id: str, at: datetime, reason: str) -> int: ...
-
-    async def revive_original(self, original_id: str, purge_after: datetime) -> None:
-        """内容删过的原件又取回来了（重新取到同一份）：内容已重新放回，清掉删除记录，
-        到期时间先按取到时算（交付成了再从交付时算）。"""
-        ...
 
 
 class ScheduleRepository(Protocol):
@@ -318,7 +315,9 @@ class RetentionRepository(Protocol):
         """到期、内容还没删的原件：（编号，对象键）。"""
         ...
 
-    async def mark_purged(self, original_id: str, at: datetime) -> bool: ...
+    async def purge_if_due(
+        self, original_id: str, at: datetime, delete: Callable[[str], Awaitable[None]]
+    ) -> bool: ...
 
 
 class StatusSender(Protocol):

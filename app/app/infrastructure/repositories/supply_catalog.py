@@ -4,13 +4,11 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import cast
 
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -718,7 +716,9 @@ class SqlCatalogRepository:
             rows = await session.execute(
                 select(SupplyOriginal.id, SupplyOriginal.object_key)
                 .where(
-                    SupplyOriginal.purge_after <= now,
+                    or_(
+                        SupplyOriginal.purge_after <= now, SupplyOriginal.purge_pending
+                    ),
                     SupplyOriginal.purged_at.is_(None),
                 )
                 .order_by(SupplyOriginal.purge_after)
@@ -726,19 +726,29 @@ class SqlCatalogRepository:
             )
             return [(str(i), key) for i, key in rows.all()]
 
-    async def mark_purged(self, original_id: str, at: datetime) -> bool:
-        """只在仍到期、没删过时记；这期间又交付了一次（留存从头算）的不记。"""
+    async def purge_if_due(
+        self, original_id: str, at: datetime, delete: Callable[[str], Awaitable[None]]
+    ) -> bool:
+        key = uuid.UUID(original_id)
         async with self._sessions()() as session, session.begin():
-            result = await session.execute(
-                update(SupplyOriginal)
-                .where(
-                    SupplyOriginal.id == uuid.UUID(original_id),
-                    SupplyOriginal.purged_at.is_(None),
-                    SupplyOriginal.purge_after <= at,
-                )
-                .values(purged_at=at)
-            )
-            return bool(cast(CursorResult, result).rowcount)
+            row = await session.get(SupplyOriginal, key, with_for_update=True)
+            if row is None or row.purged_at is not None:
+                return False
+            if not row.purge_pending and (
+                row.purge_after is None or row.purge_after > at
+            ):
+                return False
+            row.purge_pending = True
+        # Persist the intent before deleting bytes. A new fetch clears it only after
+        # restoring the bytes under the same row lock, including after a worker crash.
+        async with self._sessions()() as session, session.begin():
+            row = await session.get(SupplyOriginal, key, with_for_update=True)
+            if row is None or not row.purge_pending:
+                return False
+            await delete(row.object_key)
+            row.purge_pending = False
+            row.purged_at = at
+            return True
 
 
 def _job_row(job: SupplyJob, waiting_items: int) -> dict[str, object]:
