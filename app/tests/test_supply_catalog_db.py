@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import date, timedelta
 
@@ -17,6 +18,7 @@ from app.domain.supply.catalog import (
     AUTO_PAUSE_AFTER,
     SITE_REVIEW_WITHIN,
     Registration,
+    site_channel_id,
     site_of,
 )
 from app.domain.supply.models import (
@@ -317,7 +319,7 @@ async def test_sites_are_reviewed_per_domain_and_expire_without_review(db):
         site_of("ftp://example.com/x")
     site = await desk.catalog.ensure_site("https://www.stats.gov.cn/sj/zxfb/1.html")
     assert (site.id, site.kind, site.review) == (
-        "site-www-stats-gov-cn",
+        site_channel_id("www.stats.gov.cn"),
         "web",
         "pending",
     )
@@ -460,3 +462,61 @@ async def test_quota_limits_how_many_demands_an_hour(db):
     await refused(w.submit(idem="idem-0002-abcd"), 429, "quota_rate")
     w.clock.now += timedelta(hours=1, seconds=1)
     await w.submit(idem="idem-0003-abcd")
+
+
+async def test_auto_sites_keep_distinct_ids_and_old_registrations(db):
+    desk = Desk(db, World(db))
+    old = await desk.catalog.register(
+        "site-a-b-example-org", replace(REG, domain="a-b.example.org"), actor="admin"
+    )
+    assert (await desk.catalog.ensure_site("https://a-b.example.org/x")).id == old.id
+    distinct = await desk.catalog.ensure_site("https://a.b.example.org/x")
+    assert distinct.id != old.id
+    assert site_channel_id("a.b.example.org") != site_channel_id("a-b.example.org")
+    assert (
+        await desk.catalog.ensure_site("https://a.b.example.org/y")
+    ).id == distinct.id
+
+
+async def test_trial_records_adapter_initialization_failure(db):
+    desk = Desk(db, World(db))
+    channel = await desk.catalog.register("sample", REG, actor="admin")
+    trial = await desk.catalog.request_trial(channel.id, actor="admin", key=KEY)
+
+    def unavailable(channel):
+        raise RuntimeError("unavailable")
+
+    assert await TrialRunner(desk.repo, unavailable).run(trial.id) == "failed"
+    (persisted,) = await desk.repo.trials(channel.id, limit=10)
+    assert persisted.status == "failed" and persisted.error == "RuntimeError"
+
+
+async def test_overlapping_channel_edits_keep_committed_limits_and_audit(db):
+    desk = Desk(db, World(db))
+    channel = await desk.catalog.register("sample", REG, actor="admin")
+    waiting, resume = asyncio.Event(), asyncio.Event()
+
+    class Delayed(SqlCatalogRepository):
+        async def save_channel(self, *args, **kwargs):
+            waiting.set()
+            await resume.wait()
+            await super().save_channel(*args, **kwargs)
+
+    slow = ChannelCatalog(Delayed(lambda: db))
+    rename = asyncio.create_task(
+        slow.update(
+            channel.id, replace(REG, name="another"), actor="a", reason="rename"
+        )
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        await desk.catalog.update(
+            channel.id, replace(REG, daily_cap=300), actor="b", reason="new limit"
+        )
+    finally:
+        resume.set()
+        await refused(rename, 409, "channel_changed")
+    latest = await desk.catalog.get(channel.id)
+    assert latest.name == REG.name and latest.daily_cap == 300
+    events = await desk.repo.events(channel.id, limit=10)
+    assert [e.actor for e in events if e.action == "update"] == ["b"]

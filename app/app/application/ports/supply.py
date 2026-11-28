@@ -225,6 +225,7 @@ class CatalogRepository(Protocol):
         channel: Channel,
         event: ChannelEvent,
         *,
+        expected: Channel,
         withdraw: str | None = None,
         requeue: bool = False,
         release: list[tuple[str, Job | None]] | None = None,

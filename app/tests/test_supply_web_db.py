@@ -16,13 +16,13 @@ from test_supply_schedule_db import FakeReader, job_of, submit, year
 from app.application.ports.supply import Page
 from app.application.supply.scheduler import ProcessingIntake
 from app.application.supply.web import WebSite
-from app.domain.supply.catalog import Registration, web_doc_id
+from app.domain.supply.catalog import Registration, site_channel_id, web_doc_id
 from app.domain.supply.models import DemandItemIn, DescriptionKey, SupplyError
 from app.domain.supply.schedule import PROCESS_QUEUE
 from app.infrastructure.repositories.supply import SqlSupplyRepository
 
 PAGE = "https://www.stats.gov.cn/sj/zxfb/202610/t1.html"
-SITE = "site-www-stats-gov-cn"
+SITE = site_channel_id("www.stats.gov.cn")
 ORG = "org:11100000000013127N"
 
 

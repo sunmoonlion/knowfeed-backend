@@ -164,6 +164,7 @@ class SqlCatalogRepository:
         channel: Channel,
         event: ChannelEvent,
         *,
+        expected: Channel,
         withdraw: str | None = None,
         requeue: bool = False,
         release: list[tuple[str, Job | None]] | None = None,
@@ -171,7 +172,13 @@ class SqlCatalogRepository:
     ) -> None:
         try:
             async with self._sessions()() as session, session.begin():
-                await session.get(SupplyChannel, channel.id, with_for_update=True)
+                locked = await session.get(
+                    SupplyChannel, channel.id, with_for_update=True
+                )
+                if locked is None or _channel(locked) != expected:
+                    raise SupplyError(
+                        409, "channel_changed", "reload the channel before saving"
+                    )
                 await session.execute(
                     update(SupplyChannel)
                     .where(SupplyChannel.id == channel.id)

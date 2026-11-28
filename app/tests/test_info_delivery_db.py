@@ -445,3 +445,75 @@ async def test_version_artifacts_are_scoped_to_the_document(db, monkeypatch):
             await list_document_version_artifacts(second.document_id, first.id, session)
             == []
         )
+
+
+async def test_rebuild_pages_all_versions_and_prioritizes_old_exact_hash(
+    db, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from app.infrastructure.models.info import InfoDocument, InfoDocumentVersion
+
+    monkeypatch.setattr(service, "get_object_storage", MemoryStorage)
+    async with db() as s:
+        for i in range(3):
+            await service.ingest_uploaded_file(
+                s,
+                filename=f"{i}.md",
+                content=f"text-{i}".encode(),
+                content_type="text/markdown",
+            )
+        ids = set(await s.scalars(select(InfoDocumentVersion.id)))
+        assert len(ids) == 3
+        monkeypatch.setattr(
+            service,
+            "get_info_search_index",
+            lambda: SimpleNamespace(enabled=True, index_name="test"),
+        )
+        first = await service.rebuild_search_index(s, limit=2)
+        second = await service.rebuild_search_index(
+            s, limit=2, cursor=first["next_cursor"]
+        )
+        assert (
+            first["queued"] == 2
+            and second["queued"] == 1
+            and second["next_cursor"] is None
+        )
+        from sqlalchemy import text
+
+        rows = await s.execute(
+            text(
+                "SELECT aggregate_key FROM outbox_message WHERE deduplication_key LIKE 'info.reindex:%'"
+            )
+        )
+        assert sorted(rows.scalars()) == sorted(map(str, ids))
+        fingerprint = service._content_fingerprint("matching example")
+        old = InfoDocument(
+            title="old identical",
+            content_hash="same",
+            updated_at=datetime.now(UTC) - timedelta(days=1),
+        )
+        new = InfoDocument(title="checking")
+        s.add_all(
+            [old, new]
+            + [
+                InfoDocument(
+                    title=str(i),
+                    content_hash=f"near{i}",
+                    metadata_json={"content_fingerprint": fingerprint},
+                )
+                for i in range(201)
+            ]
+        )
+        await s.flush()
+        await service._apply_duplicate_metadata(
+            session=s, document=new, content_hash="same", text="matching example"
+        )
+        assert new.metadata_json["duplicate_state"] == "exact_duplicate"
+        assert new.metadata_json["duplicate_candidates"][0]["document_id"] == str(
+            old.id
+        )
+        assert len(new.metadata_json["duplicate_candidates"]) == 5

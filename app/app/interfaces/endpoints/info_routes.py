@@ -444,10 +444,16 @@ async def dispatch_distribution(
 
 @router.post("/admin/search-index/rebuild", response_model=SearchIndexRebuildRead)
 async def rebuild_search_index(
+    cursor: uuid.UUID | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
     session: AsyncSession = Depends(get_db_session),
 ):
-    return await info_crawl_service.rebuild_search_index(session, limit=limit)
+    try:
+        return await info_crawl_service.rebuild_search_index(
+            session, limit=limit, cursor=cursor
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.post(

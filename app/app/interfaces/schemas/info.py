@@ -225,6 +225,7 @@ class DistributionRead(BaseModel):
 
 
 class SearchIndexRebuildRead(BaseModel):
+    next_cursor: uuid.UUID | None = None
     enabled: bool
     index_name: str
     index_created: bool = False

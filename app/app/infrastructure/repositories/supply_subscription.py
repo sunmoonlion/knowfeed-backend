@@ -688,7 +688,13 @@ class SqlSubscriptionRepository:
             )
 
     async def recent_candidates(
-        self, channel_id: str, topic: str, since: datetime
+        self,
+        channel_id: str,
+        topic: str,
+        since: datetime,
+        *,
+        wanted: int,
+        sites: tuple[str, ...],
     ) -> list[dict[str, object]] | None:
         """`since` 以后同一话题、这条渠道已经搜完的那一次的候选（可能是空的）；没有回 None。"""
         async with self._sessions()() as session:
@@ -696,6 +702,8 @@ class SqlSubscriptionRepository:
                 select(SupplySearch)
                 .where(
                     SupplySearch.topic == topic,
+                    SupplySearch.wanted >= wanted,
+                    SupplySearch.sites == list(sites),
                     SupplySearch.created_at >= since,
                     SupplySearch.status.in_(("ready", "ended")),
                     SupplySearch.note.is_distinct_from("no_search_channel"),

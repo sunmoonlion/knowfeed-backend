@@ -237,14 +237,12 @@ def check_channel_id(channel_id: str) -> str:
 
 
 def site_channel_id(domain: str) -> str:
-    """待审网站自动建的渠道编号：site- 加域名（点换成连字符），过长的截断加摘要。"""
+    """待审网站自动建的渠道编号：域名简称加完整域名的摘要，区分点号和连字符。"""
     import hashlib  # noqa: PLC0415 - 只在这里用
 
     slug = "site-" + domain.replace(".", "-")
-    if len(slug) <= 40:
-        return slug
-    digest = hashlib.sha256(domain.encode()).hexdigest()[:8]
-    return slug[:31] + "-" + digest
+    digest = hashlib.sha256(domain.encode()).hexdigest()[:16]
+    return slug[:23] + "-" + digest
 
 
 TrialStatus = Literal["queued", "running", "ok", "failed"]

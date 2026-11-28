@@ -96,14 +96,16 @@ class SearchService:
         to_ask: list[Channel] = []
         for c in channels:
             found = await self.repo.recent_candidates(
-                c.id, topic.strip(), now - REUSE_WITHIN
+                c.id, topic.strip(), now - REUSE_WITHIN, wanted=wanted, sites=cleaned
             )
             if found is None:
                 to_ask.append(c)
             else:
-                reused += [{k: v for k, v in x.items() if k != "ref"} for x in found][
-                    :wanted
-                ]
+                reused += [
+                    {k: v for k, v in x.items() if k != "ref"}
+                    for x in found
+                    if _matches_sites(x, cleaned)
+                ][:wanted]
         status = "searching" if to_ask else ("ready" if channels else "ended")
         search = Search(
             id=self.new_id(),
@@ -374,6 +376,16 @@ def _pick_digest(
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _matches_sites(candidate: dict, sites: tuple[str, ...]) -> bool:
+    if not sites:
+        return True
+    try:
+        host = site_of(str(candidate.get("url") or ""))
+    except SupplyError:
+        return False
+    return any(on_site(host, domain) for domain in sites)
+
+
 def _searchable(channel: Channel) -> bool:
     return (
         channel.kind == "search"
@@ -402,8 +414,13 @@ class SearchRunner:
             channel,
             adapter.search(str(job.payload["topic"]), int(job.payload["wanted"])),  # type: ignore[arg-type]
         )
+        search = await self.repo.get_search(str(job.payload["search_id"]))
+        if search is None or search.status != "searching":
+            return "done"
         marked = []
         for n, candidate in enumerate(found):
+            if not _matches_sites(candidate, search.sites):
+                continue
             marked.append(
                 {
                     **candidate,

@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from urllib.parse import quote
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1437,7 +1437,9 @@ async def _enqueue_index_document_version(
     )
 
 
-async def rebuild_search_index(session: AsyncSession, *, limit: int) -> dict:
+async def rebuild_search_index(
+    session: AsyncSession, *, limit: int, cursor: uuid.UUID | None = None
+) -> dict:
     search_index = get_info_search_index()
     result = {
         "enabled": search_index.enabled,
@@ -1448,21 +1450,27 @@ async def rebuild_search_index(session: AsyncSession, *, limit: int) -> dict:
         "skipped": 0,
         "failed": 0,
         "errors": [],
+        "next_cursor": None,
     }
     if not search_index.enabled:
         result["skipped"] = limit
         return result
-    version_ids = (
-        (
-            await session.execute(
-                select(InfoDocumentVersion.id)
-                .order_by(InfoDocumentVersion.created_at.desc())
-                .limit(limit)
-            )
+    versions = select(InfoDocumentVersion.id)
+    if cursor is not None:
+        last = await session.get(InfoDocumentVersion, cursor)
+        if last is None:
+            raise ValueError("unknown rebuild cursor")
+        versions = versions.where(
+            tuple_(InfoDocumentVersion.created_at, InfoDocumentVersion.id)
+            < (last.created_at, last.id)
         )
-        .scalars()
-        .all()
+    versions = versions.order_by(
+        InfoDocumentVersion.created_at.desc(), InfoDocumentVersion.id.desc()
     )
+    version_ids = list((await session.scalars(versions.limit(limit + 1))).all())
+    if len(version_ids) > limit:
+        version_ids.pop()
+        result["next_cursor"] = version_ids[-1]
     request_id = uuid.uuid4()
     for version_id in version_ids:
         await enqueue_task(
@@ -1805,13 +1813,23 @@ async def _apply_duplicate_metadata(
     candidates: list[dict] = []
     duplicate_state = "unique"
 
-    result = await session.execute(
+    others = (
         select(InfoDocument)
         .where(InfoDocument.id != document.id)
-        .order_by(InfoDocument.updated_at.desc())
-        .limit(200)
+        .order_by(InfoDocument.updated_at.desc(), InfoDocument.id.desc())
     )
-    for candidate in result.scalars():
+    exact = await session.scalars(
+        others.where(InfoDocument.content_hash == content_hash).limit(5)
+    )
+    matches = list(exact)
+    if len(matches) < 5:
+        nearby = await session.scalars(
+            others.where(
+                InfoDocument.content_hash.is_distinct_from(content_hash)
+            ).limit(200)
+        )
+        matches.extend(nearby)
+    for candidate in matches:
         match_type: str | None = None
         similarity: float | None = None
         if candidate.content_hash == content_hash:
@@ -1849,7 +1867,11 @@ async def _apply_duplicate_metadata(
     metadata = dict(document.metadata_json or {})
     metadata["content_fingerprint"] = fingerprint
     metadata["duplicate_state"] = duplicate_state
-    metadata["duplicate_candidates"] = candidates[:5]
+    metadata["duplicate_candidates"] = sorted(
+        candidates,
+        key=lambda c: (c["match_type"] == "exact_hash", c["similarity"]),
+        reverse=True,
+    )[:5]
     document.metadata_json = metadata
 
 

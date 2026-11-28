@@ -454,3 +454,21 @@ async def test_cancel_retries_cleanup_without_revoking_again(db, monkeypatch):
     assert (await s.repo.get(sub.id)).status == "cancelled"
     assert (await s.service.cancel("user-token", "alice", sub.id)).status == "cancelled"
     assert attempts == 2 and s.user.calls.count(("unsubscribe", sub.id, 1)) == 1
+
+
+async def test_candidate_cache_honors_requested_count_and_subdomain(db):
+    world = Subs(db)
+    await _search_channel(world)
+    initial = await world.searches.start("alice", "工业", (), 1)
+    await world.run_all()
+    assert len((await world.searches.get("alice", initial.id)).candidates) == 1
+    larger = await world.searches.start("alice", "工业", (), 2)
+    assert larger.status == "searching"
+    await world.run_all()
+    assert len((await world.searches.get("alice", larger.id)).candidates) == 2
+    child = ("reports.www.stats.gov.cn",)
+    scoped = await world.searches.start("alice", "工业", child, 2)
+    await world.run_all()
+    assert not (await world.searches.get("alice", scoped.id)).candidates
+    cached = await world.searches.start("alice", "工业", child, 2)
+    assert cached.status == "ready" and not cached.candidates

@@ -38,7 +38,7 @@ from app.domain.supply.models import (
     refused,
     summarize,
 )
-from app.domain.supply.prematch import PrematchRequestV1, PrematchResponseV1
+from app.domain.supply.prematch import FactKeyIn, PrematchRequestV1, PrematchResponseV1
 from app.infrastructure.security.relation_auth import (
     ServiceCaller,
     require_supply_demand_service,
@@ -98,20 +98,6 @@ class DescriptionKeyIn(BaseModel):
     topics: list[str] = Field(default_factory=list, max_length=12)
     industry: str | None = Field(default=None, max_length=16)
     source_query: dict[str, object] | None = None
-
-
-class FactKeyIn(BaseModel):
-    """要哪些数的一条（knowbase 的 FactKey，SDD 0051）：只说要什么，渠道与取法由 knowfeed 定。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    kind: Literal["facts"]
-    subject: str = Field(min_length=1, max_length=64)
-    period_end: date
-    codes: list[str] = Field(min_length=1, max_length=30)
-    consolidation: Literal["consolidated", "parent"] = "consolidated"
-    duration: Literal["year", "half", "quarter", "ytd", "instant"] = "year"
-    disclosure: Literal["first", "latest"] = "first"
 
 
 class PrefillIn(BaseModel):

@@ -239,7 +239,9 @@ class ChannelCatalog:
         )
         detail: dict[str, object] = {**diff, "_needs_review": needs_review}
         await self.repo.save_channel(
-            changed, self._event(channel_id, "update", actor, reason, detail)
+            changed,
+            self._event(channel_id, "update", actor, reason, detail),
+            expected=current,
         )
         return changed
 
@@ -320,6 +322,7 @@ class ChannelCatalog:
                     reason,
                     {"license": chosen, "zone": area, "trial_id": trial.id},
                 ),
+                expected=current,
                 requeue=True,
                 release_waiting_site=changed.status != "disabled",
             )
@@ -340,6 +343,7 @@ class ChannelCatalog:
         await self.repo.save_channel(
             changed,
             self._event(channel_id, "reject", actor, reason),
+            expected=current,
             withdraw=withdraw,
         )
         return changed
@@ -364,6 +368,7 @@ class ChannelCatalog:
         await self.repo.save_channel(
             changed,
             self._event(channel_id, action, actor, reason),
+            expected=current,
             withdraw=REASON_CHANNEL_DISABLED if target == "disabled" else None,
             requeue=target == "active",
         )
@@ -522,14 +527,14 @@ class TrialRunner:
         trial = await self.repo.start_trial(trial_id, self.now())
         if trial is None:
             return "skipped"
-        channel = await self.repo.get_channel(trial.channel_id)
-        catalog = self.plugins(channel) if channel else None
-        if catalog is None:
-            await self.repo.finish_trial(
-                trial_id, self.now(), status="failed", error="plugin_unavailable"
-            )
-            return "failed"
         try:
+            channel = await self.repo.get_channel(trial.channel_id)
+            catalog = self.plugins(channel) if channel else None
+            if catalog is None:
+                await self.repo.finish_trial(
+                    trial_id, self.now(), status="failed", error="plugin_unavailable"
+                )
+                return "failed"
             listed, fetched = await self._sample(channel, catalog, trial.key)  # type: ignore[arg-type]
             if fetched is None:
                 await self.repo.finish_trial(

@@ -95,8 +95,9 @@ class DemandService:
         「再试一次」挂在哪一项下。`consent_checked`：订阅生成的（按主题订阅勾的候选），
         凭的是订阅范围同意，调用方已问过 knowbase 那条同意还在，这里不再核确认。"""
         check_demand(owner, proposer, idempotency_key, items)
+        note = note[:500] if note else None
         digest = _digest(owner, proposer, chain, task_ref, confirmation_id, items)
-        prior = await self._replay(app, idempotency_key, digest)
+        prior = await self._replay(app, idempotency_key, digest, deadline, note)
         if prior is not None:
             return prior
         if consent_checked:
@@ -143,7 +144,7 @@ class DemandService:
             created_at=now,
             conditions=conditions.as_dict(),
             deadline=deadline,
-            note=(note or None) and note[:500],
+            note=note,
         )
         tier = demand_tier(proposer, app)
         channels = await self.repo.channels()
@@ -218,19 +219,24 @@ class DemandService:
             if exc.code != "demand_exists":
                 raise
             # 同一钥匙的另一次受理先记上了：按已有的那张回（内容不同的照样拒）
-            prior = await self._replay(app, idempotency_key, digest)
+            prior = await self._replay(app, idempotency_key, digest, deadline, note)
             if prior is None:
                 raise
             return prior
         return demand, await self.repo.items_of(demand.id), False
 
     async def _replay(
-        self, app: str, idempotency_key: str, digest: str
+        self,
+        app: str,
+        idempotency_key: str,
+        digest: str,
+        deadline: datetime | None,
+        note: str | None,
     ) -> tuple[Demand, list[DemandItem], bool] | None:
         prior = await self.repo.find_demand(app, idempotency_key)
         if prior is None:
             return None
-        if prior.digest != digest:
+        if prior.digest != digest or prior.deadline != deadline or prior.note != note:
             raise SupplyError(
                 409, "idempotency_key_reused", "this key was used for another demand"
             )
