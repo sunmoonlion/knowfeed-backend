@@ -226,6 +226,12 @@ async def test_limiter_waits_a_little_inline_and_defers_long_waits(db):
     with pytest.raises(ChannelDeferred) as caught:
         await short.acquire(channel, fetch=False)
     assert caught.value.reason == "rate_limited"
+    continued = ChannelLimiter(w.schedule, global_rate=100, clock=w.clock, sleep=sleep)
+    await continued.acquire(channel, fetch=False, continuing_query=True)
+    assert slept == [60.0, 60.0]
+    with pytest.raises(ChannelDeferred) as caught:
+        await continued.acquire(channel, fetch=True, continuing_query=True)
+    assert caught.value.reason == "channel_daily_cap"
 
 
 class DeferredCatalog(FakeCatalog):
