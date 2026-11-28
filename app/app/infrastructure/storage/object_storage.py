@@ -74,10 +74,7 @@ class ObjectStorage:
             finally:
                 client.close()
         else:
-            root = Path(self._settings.storage_local_root).resolve()
-            target = (root / self.bucket / object_key).resolve()
-            if root not in target.parents:
-                raise RuntimeError("stored_object_key_invalid")
+            target = self._local_path(object_key)
             if target.stat().st_size > max_bytes:
                 raise RuntimeError("stored_object_too_large")
             data = target.read_bytes()
@@ -120,10 +117,7 @@ class ObjectStorage:
                     }
             finally:
                 client.close()
-        root = Path(self._settings.storage_local_root).resolve()
-        target = (root / self.bucket / object_key).resolve()
-        if root not in target.parents:
-            raise RuntimeError("stored_object_key_invalid")
+        target = self._local_path(object_key)
         removed = 0
         for path in (target, target.with_suffix(target.suffix + ".metadata.json")):
             if path.exists():
@@ -139,6 +133,14 @@ class ObjectStorage:
             content_type="application/json; charset=utf-8",
         )
 
+    def _local_path(self, object_key: str) -> Path:
+        root = Path(self._settings.storage_local_root).resolve()
+        bucket = (root / self.bucket).resolve()
+        target = (bucket / object_key).resolve()
+        if bucket.parent != root or bucket not in target.parents:
+            raise RuntimeError("stored_object_key_invalid")
+        return target
+
     def _put_local(
         self,
         *,
@@ -148,15 +150,16 @@ class ObjectStorage:
         sha256: str,
         metadata: Mapping[str, str] | None,
     ) -> StoredObject:
-        root = Path(self._settings.storage_local_root)
-        target = root / self.bucket / object_key
+        target = self._local_path(object_key)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+        meta_path = self._local_path(object_key + ".metadata.json")
         if metadata:
-            meta_path = target.with_suffix(target.suffix + ".metadata.json")
             meta_path.write_text(
                 json.dumps(dict(metadata), ensure_ascii=False, indent=2)
             )
+        else:
+            meta_path.unlink(missing_ok=True)
         return StoredObject(
             bucket=self.bucket,
             object_key=object_key,

@@ -75,7 +75,10 @@ def text_reading(
     if form == "html":
         reading = _from_html(content)
     elif form == "text":
-        reading = _from_text(content, markdown="markdown" in media_type)
+        reading = _from_text(
+            content,
+            markdown=media_type.partition(";")[0].strip().lower() == "text/markdown",
+        )
     else:
         raise ValueError("no text reading for this kind of content")
     if not reading.body.strip():
@@ -207,6 +210,14 @@ def recognize_periodic(pages: list[dict[str, object]]) -> DescriptionKey | None:
     start, doc_type, year, (month, day) = best
     end = cover.find("\n", start)
     title_line = cover[start : end if end != -1 else None]
+    if end != -1:
+        following = cover[end:].lstrip().splitlines()
+        if following and re.fullmatch(
+            r"[（(]?\s*(?:摘要|英文版?|english(?: version)?)\s*[）)]?",
+            following[0],
+            re.I,
+        ):
+            return None
     if any(word in title_line.lower() for word in ("摘要", "英文", "english")):
         return None
     return DescriptionKey(

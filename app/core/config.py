@@ -150,7 +150,9 @@ class Settings(BaseSettings):
     )
 
     # Info domain: original-document object storage.
-    storage_backend: str = Field(default="local", validation_alias="STORAGE_BACKEND")
+    storage_backend: Literal["local", "s3"] = Field(
+        default="local", validation_alias="STORAGE_BACKEND"
+    )
     storage_local_root: str = Field(
         default=".local-storage/knowfeed-originals",
         validation_alias="STORAGE_LOCAL_ROOT",
@@ -291,6 +293,11 @@ class Settings(BaseSettings):
     supply_process_max_running: int = Field(
         default=2, ge=1, le=50, validation_alias="SUPPLY_PROCESS_MAX_RUNNING"
     )
+
+    @field_validator("storage_backend", mode="before")
+    @classmethod
+    def normalize_storage_backend(cls, value):
+        return value.lower() if isinstance(value, str) else value
 
     @field_validator("cross_app_sources_json")
     @classmethod

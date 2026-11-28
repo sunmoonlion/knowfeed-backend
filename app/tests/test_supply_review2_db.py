@@ -359,7 +359,7 @@ KNOWBASE_SCHEMAS = (
 
 def test_11_confirm_items_match_the_knowbase_confirm_contract():
     """我们发的确认条目与 knowbase `ConfirmIn` 对得上（并列检出 knowbase-app 时核源码）：
-    条目的栏位都在 `ConfirmItemIn` 里（`follow_links` 是 knowbase 这次要加的），整体是
+    条目的栏位都在 `ConfirmItemIn` 里，整体是
     kind、items、supply；回包有 confirmation_id、items[].item_id、branches[]。"""
     sent = [
         confirm_item(DemandItemIn(KEY, ("original", "pages"), "c1")),
@@ -367,6 +367,11 @@ def test_11_confirm_items_match_the_knowbase_confirm_contract():
             DemandItemIn(None, ("original",), "c1", url=PAGE, prefill={"title": "公报"})
         ),
     ]
+    sent.append(
+        confirm_item(
+            DemandItemIn(None, ("original",), "c1", url=PAGE, follow_links=True)
+        )
+    )
     if not KNOWBASE_SCHEMAS.exists():
         pytest.skip("knowbase-app is not checked out next to knowfeed-app")
     source = KNOWBASE_SCHEMAS.read_text(encoding="utf-8")
@@ -375,7 +380,7 @@ def test_11_confirm_items_match_the_knowbase_confirm_contract():
         block = source.split(f"class {name}(BaseModel):", 1)[1].split("\nclass ", 1)[0]
         return set(re.findall(r"^    (\w+):", block, re.MULTILINE)) - {"model_config"}
 
-    allowed = fields("ConfirmItemIn") | {"follow_links"}  # knowbase 这次加
+    allowed = fields("ConfirmItemIn")
     for item in sent:
         assert set(item) <= allowed, set(item) - allowed
     assert {"kind", "items", "supply"} <= fields("ConfirmIn")

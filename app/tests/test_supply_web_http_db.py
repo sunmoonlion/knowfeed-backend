@@ -246,3 +246,13 @@ async def test_the_user_token_needs_the_knowbase_audience(monkeypatch):
     with pytest.raises(ServiceUnavailableError) as caught:
         await middleware.get_web_knowbase_token(None, "session")  # type: ignore[arg-type]
     assert caught.value.code == "knowbase_unconfigured"
+
+
+async def test_demand_rejects_a_deadline_without_timezone():
+    from pydantic import ValidationError
+
+    from app.interfaces.http.web.supply import RetryIn
+
+    with pytest.raises(ValidationError) as error:
+        RetryIn(deadline="2026-11-26T16:00:00", idempotency_key="retry-once")
+    assert error.value.errors()[0]["type"] == "timezone_aware"
