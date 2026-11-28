@@ -1,6 +1,6 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 from typing import Any, cast
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
