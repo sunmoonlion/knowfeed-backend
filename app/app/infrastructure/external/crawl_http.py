@@ -95,28 +95,28 @@ async def _resolve(host: str, port: int) -> list[str]:
     loop = asyncio.get_running_loop()
     result: asyncio.Future[list[str]] = loop.create_future()
 
-    def deliver(addresses: list[str], failed: bool):
+    def deliver(addresses: list[str], error: OSError | None):
         if result.done():
             return
-        if failed:
-            result.set_exception(CrawlFetchError("crawl_dns_failed"))
+        if error is not None:
+            result.set_exception(error)
         else:
             result.set_result(addresses)
 
     def lookup():
         addresses: list[str] = []
-        failed = False
+        error = None
         try:
             answers = socket.getaddrinfo(
                 host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
             )
             addresses = list(dict.fromkeys(str(answer[4][0]) for answer in answers))
-        except OSError:
-            failed = True
+        except OSError as exc:
+            error = exc
         finally:
             _DNS_SLOTS.release()
         try:
-            loop.call_soon_threadsafe(deliver, addresses, failed)
+            loop.call_soon_threadsafe(deliver, addresses, error)
         except RuntimeError:
             pass  # Caller timed out and its event loop has already closed.
 
@@ -133,12 +133,15 @@ async def _target(url: httpx.URL) -> str:
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        try:
-            answers = await _resolve(
-                host, url.port or (443 if url.scheme == "https" else 80)
-            )
-        except OSError:
-            raise CrawlFetchError("crawl_dns_failed") from None
+        port = url.port or (443 if url.scheme == "https" else 80)
+        for attempt in range(2):
+            try:
+                answers = await _resolve(host, port)
+                break
+            except OSError as exc:
+                if attempt or exc.errno != socket.EAI_AGAIN:
+                    raise CrawlFetchError("crawl_dns_failed") from None
+                await asyncio.sleep(0.25)
         if not answers:
             raise CrawlFetchError("crawl_dns_empty") from None
         # Reject mixed public/private answers, not merely the selected answer.
