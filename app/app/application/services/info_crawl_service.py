@@ -8,7 +8,6 @@ import time
 import uuid
 from collections import Counter
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 from sqlalchemy import func, select
@@ -18,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.application.audit_context import get_context
 from app.application.collectors import CollectorAdapter
 from app.application.collectors import get_collector_adapter as _build_collector_adapter
+from app.application.collectors.base import parse_published_at
 from app.application.errors.exceptions import ConcurrencyConflictError
 from app.application.services.delivery_outbox import ensure_distribution_dispatch_outbox
 from app.application.services.durable_tasks import (
@@ -172,13 +172,7 @@ def _extract_html(html: str, url: str) -> tuple[str, str, str, datetime | None]:
 
     metadata = trafilatura.extract_metadata(html)
     title = metadata.title if metadata and metadata.title else url
-    published_at = None
-    if metadata and metadata.date:
-        try:
-            parsed = parsedate_to_datetime(metadata.date)
-            published_at = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-        except (TypeError, ValueError):
-            published_at = None
+    published_at = parse_published_at(metadata.date) if metadata else None
 
     markdown_candidate = trafilatura.extract(
         html,

@@ -39,7 +39,8 @@ def _business_error(result: dict[str, Any]) -> None:
     texts = [
         c.get("text", "") for c in result.get("content", []) if isinstance(c, dict)
     ]
-    payloads = []
+    structured = result.get("structuredContent")
+    payloads = [structured] if isinstance(structured, dict) else []
     for value in texts:
         if not isinstance(value, str):
             continue
@@ -50,6 +51,7 @@ def _business_error(result: dict[str, Any]) -> None:
         if not isinstance(inner, dict):
             continue
         payloads.append(inner)
+    for inner in payloads:
         if inner.get("mcp_tool_error_code") not in (None, 0) or inner.get("error"):
             bad = True
         data = inner.get("data")
@@ -60,16 +62,25 @@ def _business_error(result: dict[str, Any]) -> None:
             except (TypeError, ValueError):
                 pass
     if bad:
-        if any(isinstance(t, str) and _QUOTA.search(t) for t in texts):
+        messages = [*texts, *(json.dumps(p, ensure_ascii=False) for p in payloads)]
+        if any(isinstance(t, str) and _QUOTA.search(t) for t in messages):
             raise SupplyError(402, "provider_quota_exhausted", "Wind quota exhausted")
         raise SupplyError(422, "provider_backend_error", "Wind rejected the query")
     if texts and all(
         isinstance(t, str) and t.strip().lower().rstrip("。.!！") in _EMPTY
         for t in texts
     ):
+        if (
+            isinstance(structured, dict)
+            and structured
+            and not _empty_payload(structured)
+        ):
+            raise SupplyError(
+                502,
+                "provider_response_conflict",
+                "Wind returned inconsistent data and status",
+            )
         raise SupplyError(404, "provider_no_results", "Wind returned no results")
-    if isinstance(result.get("structuredContent"), dict):
-        payloads.append(result["structuredContent"])
     if payloads and all(_empty_payload(p) for p in payloads):
         raise SupplyError(404, "provider_no_results", "Wind returned an empty dataset")
     if not result.get("content") and not result.get("structuredContent"):

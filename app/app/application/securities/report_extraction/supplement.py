@@ -77,6 +77,7 @@ def field_of(label: str) -> str | None:
 def extract_supplement(pages: Iterable[PageWords]) -> Supplement:
     out = Supplement()
     lines: list[tuple[int, list[Word]]] = []
+    in_header = True
     for page in pages:
         page_lines = [join_split_numbers(found) for found in lines_of(page.words)]
         for line in page_lines:
@@ -87,8 +88,11 @@ def extract_supplement(pages: Iterable[PageWords]) -> Supplement:
                 continue
             if _END.search(raw) and lines:
                 return _finish(out, lines)
-            if out.unit is None and not lines:
-                out.unit = unit_in(raw)
+            if in_header:
+                if any(is_number(w.text) and STRONG.search(w.text) for w in line):
+                    in_header = False
+                elif out.unit is None:
+                    out.unit = unit_in(raw)
             lines.append((page.page_number, line))
         if out.start_page is not None and (
             page.page_number - out.start_page >= MAX_SUPPLEMENT_PAGES
