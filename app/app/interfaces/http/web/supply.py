@@ -354,8 +354,16 @@ async def submit(
 
 
 @router.get("/demands", response_model=list[DemandRead])
-async def my_demands(user: WebUser, service: MyDemands = Depends(get_my_demands)):
-    return [_demand(d, items) for d, items in await service.list(user.subject)]
+async def my_demands(
+    user: WebUser,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    service: MyDemands = Depends(get_my_demands),
+):
+    return [
+        _demand(d, items)
+        for d, items in await service.list(user.subject, limit, offset)
+    ]
 
 
 @router.get("/demands/{demand_id}", response_model=DemandRead)

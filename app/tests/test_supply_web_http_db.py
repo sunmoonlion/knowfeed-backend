@@ -101,6 +101,9 @@ async def test_a_user_submits_sees_cancels_and_retries_own_demands(db):
         json={**body, "idempotency_key": "idem-web-0002", "deadline": None},
     )
     assert missing.status_code == 422
+    assert (
+        await client.get("/api/web/v1/supply/demands?offset=1&limit=1")
+    ).json() == []
     listed = await client.get("/api/web/v1/supply/demands")
     assert [d["demand_id"] for d in listed.json()] == [demand["demand_id"]]
     # 别人看不到

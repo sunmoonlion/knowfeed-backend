@@ -376,7 +376,7 @@ class SqlSupplyRepository:
             return (_item(row[0]), _demand(row[1])) if row is not None else None
 
     async def demands_of(
-        self, owner: str, limit: int
+        self, owner: str, limit: int, offset: int = 0
     ) -> list[tuple[Demand, list[DemandItem]]]:
         """本人名下的需求单（新的在前），连同各项。"""
         async with self._sessions()() as session:
@@ -386,7 +386,10 @@ class SqlSupplyRepository:
                     await session.execute(
                         select(SupplyDemand)
                         .where(SupplyDemand.owner_subject == owner)
-                        .order_by(SupplyDemand.created_at.desc())
+                        .order_by(
+                            SupplyDemand.created_at.desc(), SupplyDemand.id.desc()
+                        )
+                        .offset(offset)
                         .limit(limit)
                     )
                 ).scalars()

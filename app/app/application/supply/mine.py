@@ -274,8 +274,12 @@ class MyDemands:
             retry_of={0: item.id},
         )
 
-    async def list(self, owner: str) -> list[tuple[Demand, list[DemandItem]]]:
-        return await self.repo.demands_of(owner, MAX_LISTED)
+    async def list(
+        self, owner: str, limit: int = MAX_LISTED, offset: int = 0
+    ) -> list[tuple[Demand, list[DemandItem]]]:
+        return await self.repo.demands_of(
+            owner, max(1, min(MAX_LISTED, limit)), max(0, offset)
+        )
 
 
 def _digest(
