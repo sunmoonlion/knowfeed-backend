@@ -48,6 +48,10 @@ class PageWords:
     words: tuple[Word, ...]
 
 
+def per_share(label: str) -> bool:
+    return "每股" in label or "元/股" in label
+
+
 @dataclass(frozen=True)
 class ExtractedRow:
     page: int

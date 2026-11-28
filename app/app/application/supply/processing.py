@@ -31,12 +31,13 @@ from app.domain.securities.report_statements import (
     UNIT_ON_STATEMENT,
     ExtractedStatement,
     PageWords,
+    per_share,
 )
 from app.domain.supply.models import DescriptionKey
 
 PAGES_VERSION = "pages-pdfplumber-1"
-FACTS_VERSION = "periodic-statements-3"
-RULE = "knowfeed-periodic-statements-3:catalog-label"
+FACTS_VERSION = "periodic-statements-4"
+RULE = "knowfeed-periodic-statements-4:catalog-label"
 
 # 旧目录的字段 → knowbase 科目表（第 1 版）的编码；锁测试核这些编码在 knowbase 的科目表里
 FIELD_TO_CODE: dict[str, str] = {
@@ -262,7 +263,7 @@ def _one(
     duration: str,
 ) -> None:
     label = _STATEMENT_LABELS[name]
-    resolution = resolve(name, statement.rows)
+    resolution = resolve(name, statement.rows, include_per_share=True)
     source_labels = {
         id(line.row): line.source_label for line in resolution.lines.values()
     }
@@ -286,7 +287,7 @@ def _one(
                 {
                     "label": raw_label[:200],
                     "value": str(value),
-                    "unit": statement.unit,
+                    "unit": "元/股" if per_share(raw_label) else statement.unit,
                     "period_end": period_end.isoformat(),
                     "duration": duration,
                     "consolidation": "consolidated",
@@ -315,7 +316,11 @@ def _one(
             out.standard.append(
                 {
                     "code": code,
-                    "value": str(value * statement.factor),
+                    "value": str(
+                        value
+                        if per_share(line.source_label)
+                        else value * statement.factor
+                    ),
                     "period_end": period_end.isoformat(),
                     "duration": duration,
                     "consolidation": "consolidated",

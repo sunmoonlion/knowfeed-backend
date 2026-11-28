@@ -346,3 +346,48 @@ def test_a_report_without_the_supplement_says_so():
 )
 def test_supplement_labels(label, name):
     assert field_of(label) == name
+
+
+def test_table_extraction_keeps_eps_and_requires_nonzero_scale_evidence():
+    from datetime import date
+    from decimal import Decimal
+
+    from app.application.securities.report_extraction.checks import check_unit
+    from app.application.supply.processing import StatementFacts, _one
+    from app.domain.securities.report_statements import (
+        UNIT_ON_STATEMENT,
+        ExtractedRow,
+        ExtractedStatement,
+        Resolution,
+        ResolvedLine,
+    )
+
+    eps = ExtractedRow(5, "基本每股收益（元/股）", Decimal("1.25"), None)
+    zero = ExtractedRow(8, "投资收益", Decimal(0), None)
+    for unit in ("元", "万元", "百万元"):
+        statement = ExtractedStatement(
+            "income_statement", 5, unit, UNIT_ON_STATEMENT, False, (eps, zero), {}
+        )
+        out = StatementFacts()
+        _one(
+            out,
+            "income_statement",
+            statement,
+            date(2025, 12, 31),
+            date(2024, 12, 31),
+            "year",
+        )
+        assert out.raw[0]["unit"] == "元/股"
+        assert out.raw[1]["unit"] == unit
+        assert [
+            (x["code"], x["value"]) for x in out.standard if x["code"] == "IS.EPS_BASIC"
+        ] == [("IS.EPS_BASIC", "1.25")]
+        found = Resolution(
+            {"invest_income": ResolvedLine("invest_income", zero, 1, zero.label)},
+            (),
+            (),
+        )
+        assert check_unit(statement, found, {"invest_income": Decimal(0)}) == (
+            "no_reference",
+            {},
+        )
