@@ -182,6 +182,20 @@ async def test_the_security_line_goes_and_supply_stays(at_0018) -> None:
     channels = await _all(engine, "SELECT id FROM supply_channel ORDER BY id")
     assert channels
 
+    async with engine.begin() as c:
+        await c.execute(
+            text("""
+            INSERT INTO outbox_dead_letter(message_id,error_code)
+            SELECT id,'test' FROM outbox_message WHERE topic LIKE 'knowfeed.security.%'
+        """)
+        )
+        await c.execute(
+            text("""
+            INSERT INTO outbox_execution(resource_key,message_id,owner,epoch,expires_at)
+            SELECT id::text,id,gen_random_uuid(),1,now() FROM outbox_message
+            WHERE topic LIKE 'knowfeed.security.%'
+        """)
+        )
     await migrate("upgrade")
     for table in TABLES:
         assert await _all(engine, "SELECT to_regclass(:t)", t=table) == [(None,)]

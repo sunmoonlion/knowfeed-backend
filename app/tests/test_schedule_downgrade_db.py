@@ -207,3 +207,72 @@ async def test_downgrade_settles_work_on_the_removed_channel(at_0021):
         await _all(engine, "SELECT id FROM supply_channel WHERE id = 'cninfo-irm'")
         == []
     )
+
+
+async def test_preexisting_irm_channel_is_preserved_across_schedule_migration():
+    engine, schema = await _schema(UP_TO[:-1])
+    try:
+        async with engine.begin() as c:
+            await c.execute(
+                text("""
+                INSERT INTO supply_channel(id,name,kind,plugin,doc_types,readings,license,review,
+                    rate_per_minute,daily_cap,priority,status,consecutive_failures,render_allowed,
+                    obey_robots,config,created_at,updated_at)
+                SELECT 'cninfo-irm','Existing',kind,plugin,doc_types,readings,license,review,
+                    rate_per_minute,daily_cap,priority,status,consecutive_failures,render_allowed,
+                    obey_robots,config,now(),now() FROM supply_channel LIMIT 1
+            """)
+            )
+            await c.run_sync(_run, [TARGET])
+            await c.run_sync(_run, [TARGET], "downgrade")
+            assert (
+                await c.execute(
+                    text("SELECT name FROM supply_channel WHERE id='cninfo-irm'")
+                )
+            ).scalar_one() == "Existing"
+    finally:
+        async with engine.begin() as c:
+            await c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await engine.dispose()
+
+
+async def test_legacy_delivery_with_same_key_keeps_both_messages():
+    target = next((ROOT / "alembic/versions").glob("*0007_durable*"))
+    engine, schema = await _schema(_upto(target)[:-1])
+    try:
+        async with engine.begin() as c:
+            await c.execute(
+                text("""
+                WITH doc AS (
+                    INSERT INTO info_document(id,title,status,metadata_json)
+                    VALUES(gen_random_uuid(),'Fixture','active','{}') RETURNING id
+                ), ver AS (
+                    INSERT INTO info_document_version(id,document_id,version_no,source_url,title,
+                        content_hash,extraction_status,metadata_json)
+                    SELECT gen_random_uuid(),id,1,'https://example.test/doc','Fixture',
+                        repeat('a',64),'pending','{}' FROM doc RETURNING id,document_id
+                ), distribution AS (
+                    INSERT INTO distribution_record(id,document_id,document_version_id,
+                        target_app,content_hash,status,payload)
+                    SELECT gen_random_uuid(),document_id,id,'fixture',repeat('a',64),'pending','{}'
+                    FROM ver RETURNING id
+                )
+                INSERT INTO delivery_outbox_message(id,topic,aggregate_type,aggregate_id,idempotency_key)
+                SELECT gen_random_uuid(),topic,'distribution',distribution.id,'same-key'
+                FROM distribution CROSS JOIN unnest(ARRAY['info.index.v1','info.crawl.v1']) topic
+            """)
+            )
+            await c.run_sync(_run, [target])
+            actual = (
+                await c.execute(
+                    text("""
+                SELECT count(*),count(DISTINCT m.deduplication_key)
+                FROM delivery_outbox_message_legacy d JOIN outbox_message m ON m.id=d.id AND m.topic=d.topic
+            """)
+                )
+            ).one()
+            assert actual == (2, 2)
+    finally:
+        async with engine.begin() as c:
+            await c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await engine.dispose()

@@ -50,6 +50,9 @@ TABLES = (
 
 def upgrade() -> None:
     topics = ", ".join(f"'{topic}'" for topic in OLD_TOPICS)
+    for table in ("outbox_dead_letter", "outbox_execution", "inbox_message"):
+        op.execute(f"DELETE FROM {table} WHERE message_id IN "
+                   f"(SELECT id FROM outbox_message WHERE topic IN ({topics}))")
     op.execute(f"DELETE FROM outbox_message WHERE topic IN ({topics})")
     for table in TABLES:
         op.drop_table(table)

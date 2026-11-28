@@ -84,7 +84,7 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        INSERT INTO supply_channel (id, name, kind, plugin, doc_types, readings,
+        WITH seeded AS (INSERT INTO supply_channel (id, name, kind, plugin, doc_types, readings,
             license, review, rate_per_minute, daily_cap, priority, status,
             consecutive_failures, domain, terms_url, render_allowed, obey_robots,
             config, max_running, created_at, updated_at)
@@ -93,18 +93,12 @@ def upgrade() -> None:
             'pending', 10, 500, 20, 'active', 0, 'irm.cninfo.com.cn',
             'https://irm.cninfo.com.cn/', false, true, '{"markets": ["SZ"]}', 1,
             now(), now())
-        ON CONFLICT (id) DO NOTHING
-        """
-    )
-    op.execute(
-        """
+        ON CONFLICT (id) DO NOTHING RETURNING id)
         INSERT INTO supply_channel_event (id, channel_id, action, actor, reason,
             detail, at)
-        SELECT gen_random_uuid(), 'cninfo-irm', 'register', 'system',
-            '发版前补齐 F9：互动问答渠道，待平台人员试采、放行', '{}'::jsonb, now()
-        WHERE NOT EXISTS (
-            SELECT 1 FROM supply_channel_event WHERE channel_id = 'cninfo-irm'
-        )
+        SELECT gen_random_uuid(), seeded.id, 'register', 'system',
+            '发版前补齐 F9：互动问答渠道，待平台人员试采、放行', '{"seed_revision":"20261030_0021"}'::jsonb, now()
+        FROM seeded
         """
     )
 
@@ -113,26 +107,32 @@ def downgrade() -> None:
     # 删渠道之前先收拾挂在它上面的：没办完的作业取消，在等的需求项转「无法满足」（渠道停用），
     # 免得回退后作业、需求项指着一条不存在的渠道（独立审第 16 条）。回退在迁移里跑，状态
     # 通知不经发件箱推，应用按单号查得到。
-    op.execute(
-        """
-        UPDATE supply_job SET status = 'failed', last_error = 'channel_removed',
-            finished_at = now()
-        WHERE channel_id = 'cninfo-irm'
-            AND status IN ('queued', 'running', 'waiting')
-        """
-    )
-    op.execute(
-        """
-        UPDATE supply_demand_item SET status = 'unsatisfiable',
-            reason = 'channel_disabled', updated_at = now()
-        WHERE channel_id = 'cninfo-irm'
-            AND status NOT IN ('ready', 'partial', 'failed', 'unsatisfiable',
-                'cancelled', 'timeout')
-        """
-    )
-    op.execute("DELETE FROM supply_channel_trial WHERE channel_id = 'cninfo-irm'")
-    op.execute("DELETE FROM supply_channel_event WHERE channel_id = 'cninfo-irm'")
-    op.execute("DELETE FROM supply_channel WHERE id = 'cninfo-irm'")
+    owns_channel = op.get_bind().execute(sa.text("""
+        SELECT EXISTS (SELECT 1 FROM supply_channel_event
+            WHERE channel_id='cninfo-irm' AND action='register' AND actor='system'
+              AND detail->>'seed_revision'='20261030_0021')
+    """)).scalar_one()
+    if owns_channel:
+        op.execute(
+            """
+            UPDATE supply_job SET status = 'failed', last_error = 'channel_removed',
+                finished_at = now()
+            WHERE channel_id = 'cninfo-irm'
+                AND status IN ('queued', 'running', 'waiting')
+            """
+        )
+        op.execute(
+            """
+            UPDATE supply_demand_item SET status = 'unsatisfiable',
+                reason = 'channel_disabled', updated_at = now()
+            WHERE channel_id = 'cninfo-irm'
+                AND status NOT IN ('ready', 'partial', 'failed', 'unsatisfiable',
+                    'cancelled', 'timeout')
+            """
+        )
+        op.execute("DELETE FROM supply_channel_trial WHERE channel_id = 'cninfo-irm'")
+        op.execute("DELETE FROM supply_channel_event WHERE channel_id = 'cninfo-irm'")
+        op.execute("DELETE FROM supply_channel WHERE id = 'cninfo-irm'")
     op.drop_table("supply_turn")
     op.drop_index("ix_supply_channel_request_at", table_name="supply_channel_request")
     op.drop_index(
