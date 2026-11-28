@@ -424,3 +424,24 @@ async def test_legacy_migration_preserves_id_and_completed_receipt(db, monkeypat
         )
         == 1
     )
+
+
+async def test_version_artifacts_are_scoped_to_the_document(db, monkeypatch):
+    from app.interfaces.endpoints.info_routes import list_document_version_artifacts
+
+    async with db() as session:
+        first = await upload(session, monkeypatch)
+        second = await service.ingest_uploaded_file(
+            session,
+            filename="another.md",
+            content=b"# Another",
+            content_type="text/markdown",
+        )
+        assert first.document_id != second.document_id
+        assert await list_document_version_artifacts(
+            first.document_id, first.id, session
+        )
+        assert (
+            await list_document_version_artifacts(second.document_id, first.id, session)
+            == []
+        )

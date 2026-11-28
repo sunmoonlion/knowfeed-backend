@@ -108,8 +108,8 @@ def test_local_get_bytes_cannot_leave_the_storage_root(
         storage = _local(tmp_path / "root", monkeypatch)
         (tmp_path / "root").mkdir()
         (tmp_path / "secret.txt").write_bytes(b"outside")
-        for key in ("../../secret.txt", "../secret.txt", "/etc/hostname"):
-            with pytest.raises((RuntimeError, OSError)):
+        for key in ("../../secret.txt", "../secret.txt", str(tmp_path / "secret.txt")):
+            with pytest.raises(RuntimeError, match="stored_object_key_invalid"):
                 storage.get_bytes(object_key=key)
     finally:
         get_settings.cache_clear()

@@ -214,12 +214,35 @@ class HttpWind:
             1,
             headers,
         )
-        result = await self._rpc(client, url, "tools/list", {}, 2, headers)
-        return [
-            t
-            for t in result.get("tools", [])
-            if isinstance(t, dict) and t.get("name") in TOOLS[service]
-        ]
+        catalog = []
+        seen: set[str] = set()
+        params = {}
+        for page in range(100):
+            result = await self._rpc(
+                client, url, "tools/list", params, page + 2, headers
+            )
+            tools = result.get("tools")
+            if not isinstance(tools, list):
+                raise SupplyError(
+                    502, "provider_response_invalid", "Invalid Wind tool directory"
+                )
+            catalog.extend(
+                t
+                for t in tools
+                if isinstance(t, dict) and t.get("name") in TOOLS[service]
+            )
+            cursor = result.get("nextCursor")
+            if cursor is None:
+                return catalog
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+            params = {"cursor": cursor}
+        raise SupplyError(
+            502,
+            "provider_catalog_incomplete",
+            "Wind directory pagination did not complete",
+        )
 
     async def tools(self, service: str) -> list[dict[str, Any]]:
         endpoint(service)
@@ -272,7 +295,7 @@ class HttpWind:
                 url,
                 "tools/call",
                 {"name": tool, "arguments": arguments},
-                3,
+                "call",
                 headers,
             )
             _business_error(result)

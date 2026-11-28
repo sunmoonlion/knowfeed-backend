@@ -21,7 +21,7 @@ from datetime import date, datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from app.application.errors.exceptions import AppException
 from app.application.supply.demands import DemandService
@@ -140,6 +140,16 @@ class DemandItemModel(BaseModel):
         min_length=1, max_length=4
     )
 
+    @model_validator(mode="after")
+    def check_target(self):
+        if (self.key is None) == (self.url is None):
+            raise ValueError("provide exactly one of key or url")
+        if self.url is None and (
+            self.follow_links or self.prefill is not None or self.declared_public
+        ):
+            raise ValueError("URL options require a URL target")
+        return self
+
 
 class DemandIn(BaseModel):
     """应用代用户提（或替运行中的专家提）的精确描述或给网址需求。"""
@@ -152,7 +162,7 @@ class DemandIn(BaseModel):
     task_ref: str | None = Field(default=None, max_length=255)
     confirmation_id: str = Field(min_length=1, max_length=64)
     idempotency_key: str = Field(min_length=8, max_length=128)
-    deadline: datetime | None = None
+    deadline: AwareDatetime | None = None
     note: str | None = Field(default=None, max_length=500)
     items: list[DemandItemModel] = Field(min_length=1, max_length=50)
 

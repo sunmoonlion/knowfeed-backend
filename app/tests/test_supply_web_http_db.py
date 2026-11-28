@@ -256,3 +256,24 @@ async def test_demand_rejects_a_deadline_without_timezone():
     with pytest.raises(ValidationError) as error:
         RetryIn(deadline="2026-11-26T16:00:00", idempotency_key="retry-once")
     assert error.value.errors()[0]["type"] == "timezone_aware"
+
+
+def test_fact_request_cannot_drop_a_url_or_its_options():
+    from pydantic import ValidationError
+
+    from app.interfaces.http.internal.supply import DemandItemModel
+
+    baseline = {
+        "confirmation_item": "c1",
+        "key": {
+            "kind": "facts",
+            "period_end": "2025-12-31",
+            "subject": "600519.SH",
+            "codes": ["IS.REVENUE"],
+        },
+        "readings": ["table"],
+    }
+    assert DemandItemModel.model_validate(baseline).key
+    for extra in ({"url": "https://example.test/report"}, {"follow_links": True}):
+        with pytest.raises(ValidationError):
+            DemandItemModel.model_validate(baseline | extra)

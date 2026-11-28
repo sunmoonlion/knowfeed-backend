@@ -344,7 +344,7 @@ async def list_document_version_artifacts(
     if document is None:
         raise HTTPException(status_code=404, detail="document not found")
     return await info_crawl_service.list_artifacts(
-        session, document_version_id=version_id
+        session, document_id=document_id, document_version_id=version_id
     )
 
 

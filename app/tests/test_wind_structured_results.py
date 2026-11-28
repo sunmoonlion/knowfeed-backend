@@ -45,3 +45,29 @@ async def test_display_and_structured_data_conflict():
     with pytest.raises(SupplyError) as exc:
         await call(payload)
     assert exc.value.code == "provider_response_conflict"
+
+
+async def test_catalog_reads_next_page_before_selecting_tool():
+    server = Server()
+    pages = []
+
+    def paged(request):
+        body = json.loads(request.content)
+        if body["method"] == "tools/list":
+            pages.append(body["params"])
+            if len(pages) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {"tools": [], "nextCursor": "more"},
+                    },
+                )
+        return server(request)
+
+    client = HttpWind(SecretStr("synthetic-key"), transport=httpx.MockTransport(paged))
+    assert await client.call(
+        "financial_docs", "get_company_announcements", {"question": "fixture"}
+    )
+    assert pages == [{}, {"cursor": "more"}]

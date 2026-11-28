@@ -119,7 +119,7 @@ class ObjectStorage:
                 client.close()
         target = self._local_path(object_key)
         removed = 0
-        for path in (target, target.with_suffix(target.suffix + ".metadata.json")):
+        for path in (target, self._local_path(object_key + ".metadata.json")):
             if path.exists():
                 path.unlink()
                 removed += 1
@@ -151,9 +151,9 @@ class ObjectStorage:
         metadata: Mapping[str, str] | None,
     ) -> StoredObject:
         target = self._local_path(object_key)
+        meta_path = self._local_path(object_key + ".metadata.json")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-        meta_path = self._local_path(object_key + ".metadata.json")
         if metadata:
             meta_path.write_text(
                 json.dumps(dict(metadata), ensure_ascii=False, indent=2)
