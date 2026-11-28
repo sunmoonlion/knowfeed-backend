@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import socket
 import subprocess
 import sys
 import zlib
@@ -574,3 +575,31 @@ async def test_a_request_may_ask_for_more_than_the_default_up_to_the_ceiling(
     )
     await odd.fetch(request())
     assert seen == [(10, 20)]  # 封顶值比默认值还小时，以默认值为准
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("errors", "attempts", "success"),
+    [
+        ([socket.EAI_AGAIN], 2, True),
+        ([socket.EAI_AGAIN, socket.EAI_AGAIN], 2, False),
+        ([socket.EAI_NONAME], 1, False),
+    ],
+)
+async def test_temporary_dns_retry(monkeypatch, errors, attempts, success):
+    calls = []
+
+    def lookup(host, port, **kwargs):
+        calls.append(host)
+        if len(calls) <= len(errors):
+            raise socket.gaierror(errors[len(calls) - 1], "lookup failure")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    target = crawl_http._target(httpx.URL("https://example.org"))
+    if success:
+        assert await target == "93.184.216.34"
+    else:
+        with pytest.raises(crawl_http.CrawlFetchError, match="crawl_dns_failed"):
+            await target
+    assert len(calls) == attempts
