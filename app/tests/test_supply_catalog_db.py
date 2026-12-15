@@ -139,6 +139,14 @@ async def test_register_trial_and_review_with_a_record_of_who_and_why(db):
         422,
         "reason_required",
     )
+    for person in ("op-1", "op-2"):
+        for action in ("approve", "reject"):
+            await refused(
+                desk.catalog.review("sse", action, actor=person, reason="同人兼岗"),
+                403,
+                "independent_review_required",
+            )
+    assert (await desk.catalog.get("sse")).review == "pending"
     approved = await desk.catalog.review(
         "sse", "approve", actor="op-3", reason="交易所官方披露", license="sale"
     )
@@ -188,7 +196,7 @@ async def test_order_decides_which_channel_is_tried_first(db):
     await desk.catalog.register("sse", REG, actor="op")
     t = await desk.catalog.request_trial("sse", KEY, actor="op")
     await desk.trials.run(t.id)
-    await desk.catalog.review("sse", "approve", actor="op", reason="官方")
+    await desk.catalog.review("sse", "approve", actor="reviewer", reason="官方")
     await refused(
         desk.catalog.reorder(["sse", "nope"], actor="op"), 422, "order_invalid"
     )

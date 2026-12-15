@@ -182,7 +182,7 @@ def feed_items(
         if tag == "item" or tag.endswith("}item"):
             node = item.find("{*}link")
             link = (node.text or "").strip() if node is not None else ""
-            if link:
+            if node is not None and link:
                 link = urljoin(bases[node], link)
             if not link:
                 guid = item.find("{*}guid")

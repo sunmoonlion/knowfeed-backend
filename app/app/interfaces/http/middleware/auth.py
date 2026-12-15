@@ -15,6 +15,7 @@ from app.application.errors.exceptions import (
 from app.application.services.auth_service import AuthService
 from app.bootstrap.auth import build_auth_service
 from app.domain.security import BrowserSession, Principal
+from app.infrastructure.repositories.data_desk import release_revoked
 from app.infrastructure.security import ServiceIdentityVerifier
 from app.infrastructure.security.staff import (
     authorize_action,
@@ -71,6 +72,7 @@ async def get_admin_browser_session(
     roles = await live_staff(
         session, _settings, authority=admin_auth_service, session_id=session_id
     )
+    await release_revoked(session.principal, roles)
     request.state.staff_roles = roles
     current = selected_staff(session, roles)
     if session.selected_job and not current.principal.roles:

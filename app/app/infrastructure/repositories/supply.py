@@ -277,7 +277,7 @@ class SqlSupplyRepository:
                     row.lease = uuid.UUID(lease)
                     row.created_at = at
                     row.digest = digest
-                    if in_flight:
+                    if row.result is None:
                         return None
                     return {"digest": digest, "resumed": dict(row.result)}
                 return {"digest": row.digest, "result": None, "demand_id": None}

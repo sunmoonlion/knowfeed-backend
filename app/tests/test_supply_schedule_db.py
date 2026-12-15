@@ -63,7 +63,7 @@ async def approve(desk: Desk, channel_id: str, registration, license=None) -> No
     await desk.catalog.review(
         channel_id,
         "approve",
-        actor="op",
+        actor="reviewer",
         reason="审过",
         license=license,
         zone="disclosure",  # 测试里的目录型渠道当法定披露
@@ -675,7 +675,9 @@ async def test_questions_and_answers_are_delivered_as_text_and_not_fetched_twice
     w.clock.now = datetime.now(UTC) + timedelta(minutes=1)
     trial = await desk.catalog.request_trial("cninfo-irm", KEY, actor="op")
     await desk.trials.run(trial.id)
-    await desk.catalog.review("cninfo-irm", "approve", actor="op", reason="公开问答")
+    await desk.catalog.review(
+        "cninfo-irm", "approve", actor="reviewer", reason="公开问答"
+    )
     qa = QaCatalog()
     w.catalogs["cninfo-irm"] = qa
     window = DescriptionKey("000001.SZ", "ir_qa", date(2026, 10, 1), date(2026, 10, 31))

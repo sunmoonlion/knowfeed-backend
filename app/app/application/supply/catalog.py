@@ -280,6 +280,7 @@ class ChannelCatalog:
             problem = await self.approval_problem(channel_id, trial)
             if problem:
                 raise problem
+            assert trial is not None
             chosen = license or current.license
             if chosen not in ("self", "via_expert", "sale"):
                 raise refused("license_invalid", "license is self/via_expert/sale")

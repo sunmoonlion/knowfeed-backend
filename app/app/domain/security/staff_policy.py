@@ -3,146 +3,167 @@ APP = "knowfeed"
 ROLES = {
     "knowfeed.system": "系统管理员",
     "knowfeed.operations": "运维人员",
-    "knowfeed.finance": "财务人员",
     "knowfeed.audit": "审计人员",
-    "knowfeed.support": "客服人员",
-    "knowfeed.manager": "业务管理员",
-    "knowfeed.channels": "渠道管理",
-    "knowfeed.collection": "采集",
-    "knowfeed.quality": "供给质量审核"
+    "knowfeed.supervisor": "数据运营主管",
+    "knowfeed.register": "渠道管理员 · 登记",
+    "knowfeed.connect": "渠道管理员 · 连接",
+    "knowfeed.trial": "渠道管理员 · 试采",
+    "knowfeed.order": "渠道管理员 · 调序",
+    "knowfeed.publish": "渠道管理员 · 规则发布",
+    "knowfeed.source_review": "来源审核员 · 准入",
+    "knowfeed.receipt_review": "来源审核员 · 供给验收",
+    "knowfeed.collect_ops": "采集运维人员"
 }
 ACTIONS = {
     "enqueue_ping": [
         "knowfeed.operations"
     ],
-    "register_channel": [
-        "knowfeed.channels"
+    "assign": [
+        "knowfeed.supervisor"
     ],
-    "reorder_channels": [
-        "knowfeed.channels"
+    "reassign": [
+        "knowfeed.supervisor"
     ],
-    "update_channel": [
-        "knowfeed.channels"
-    ],
-    "set_channel_status": [
-        "knowfeed.channels"
-    ],
-    "request_trial": [
-        "knowfeed.channels"
-    ],
-    "pending_sites": [
-        "knowfeed.channels"
-    ],
-    "create_source": [
-        "knowfeed.channels"
-    ],
-    "list_sources": [
-        "knowfeed.channels"
-    ],
-    "create_collector": [
-        "knowfeed.channels"
-    ],
-    "list_collectors": [
-        "knowfeed.channels"
-    ],
-    "discover_collector": [
-        "knowfeed.channels"
-    ],
-    "list_channels": [
-        "knowfeed.channels",
-        "knowfeed.quality"
-    ],
-    "channel_detail": [
-        "knowfeed.channels",
-        "knowfeed.quality"
-    ],
-    "gaps": [
-        "knowfeed.collection"
-    ],
-    "queue": [
-        "knowfeed.collection"
-    ],
-    "jobs": [
-        "knowfeed.collection"
-    ],
-    "job_detail": [
-        "knowfeed.collection"
-    ],
-    "requeue_job": [
-        "knowfeed.collection"
-    ],
-    "create_crawl_job": [
-        "knowfeed.collection"
-    ],
-    "get_crawl_job": [
-        "knowfeed.collection"
-    ],
-    "run_crawl_job": [
-        "knowfeed.collection"
-    ],
-    "mark_document_relation": [
-        "knowfeed.collection"
-    ],
-    "update_document_entity_links": [
-        "knowfeed.collection"
-    ],
-    "update_document_summary_profile": [
-        "knowfeed.collection"
-    ],
-    "create_knowledge_distribution": [
-        "knowfeed.collection"
+    "data_queue": [
+        "knowfeed.supervisor",
+        "knowfeed.collect_ops"
     ],
     "list_distributions": [
-        "knowfeed.collection"
+        "knowfeed.audit"
     ],
     "get_distribution": [
-        "knowfeed.collection"
+        "knowfeed.audit"
     ],
-    "update_distribution_status": [
-        "knowfeed.collection"
+    "update_distribution_status": [],
+    "retired_distribution_action": [],
+    "create_knowledge_distribution": [],
+    "register_channel": [
+        "knowfeed.register"
     ],
-    "retired_distribution_action": [
-        "knowfeed.collection"
+    "update_channel": [
+        "knowfeed.register"
     ],
-    "upload_document": [
-        "knowfeed.collection"
+    "create_source": [
+        "knowfeed.register"
     ],
-    "list_documents": [
-        "knowfeed.collection",
-        "knowfeed.quality"
+    "list_sources": [
+        "knowfeed.register"
     ],
-    "get_document": [
-        "knowfeed.collection",
-        "knowfeed.quality"
+    "create_collector": [
+        "knowfeed.register"
     ],
-    "list_document_versions": [
-        "knowfeed.collection",
-        "knowfeed.quality"
+    "list_collectors": [
+        "knowfeed.register"
     ],
-    "get_artifact": [
-        "knowfeed.collection",
-        "knowfeed.quality"
+    "discover_collector": [
+        "knowfeed.register"
     ],
-    "list_crawl_job_artifacts": [
-        "knowfeed.collection",
-        "knowfeed.quality"
+    "bind_connection": [
+        "knowfeed.connect"
     ],
-    "list_document_artifacts": [
-        "knowfeed.collection",
-        "knowfeed.quality"
+    "request_trial": [
+        "knowfeed.trial"
     ],
-    "list_document_version_artifacts": [
-        "knowfeed.collection",
-        "knowfeed.quality"
+    "reorder_channels": [
+        "knowfeed.order"
+    ],
+    "set_channel_status": [
+        "knowfeed.publish"
+    ],
+    "publish_rule": [
+        "knowfeed.publish"
+    ],
+    "list_channels": [
+        "knowfeed.register",
+        "knowfeed.connect",
+        "knowfeed.trial",
+        "knowfeed.order",
+        "knowfeed.publish",
+        "knowfeed.source_review"
+    ],
+    "channel_detail": [
+        "knowfeed.register",
+        "knowfeed.connect",
+        "knowfeed.trial",
+        "knowfeed.order",
+        "knowfeed.publish",
+        "knowfeed.source_review"
+    ],
+    "pending_sites": [
+        "knowfeed.source_review"
     ],
     "review_channel": [
-        "knowfeed.quality"
+        "knowfeed.source_review"
+    ],
+    "gaps": [
+        "knowfeed.collect_ops"
+    ],
+    "queue": [
+        "knowfeed.collect_ops"
+    ],
+    "jobs": [
+        "knowfeed.collect_ops"
+    ],
+    "job_detail": [
+        "knowfeed.collect_ops"
+    ],
+    "requeue_job": [
+        "knowfeed.collect_ops"
+    ],
+    "create_crawl_job": [
+        "knowfeed.collect_ops"
+    ],
+    "get_crawl_job": [
+        "knowfeed.collect_ops"
+    ],
+    "run_crawl_job": [
+        "knowfeed.collect_ops"
+    ],
+    "mark_document_relation": [
+        "knowfeed.collect_ops"
+    ],
+    "update_document_entity_links": [
+        "knowfeed.collect_ops"
+    ],
+    "update_document_summary_profile": [
+        "knowfeed.collect_ops"
+    ],
+    "upload_document": [
+        "knowfeed.collect_ops"
+    ],
+    "list_documents": [
+        "knowfeed.collect_ops",
+        "knowfeed.receipt_review"
+    ],
+    "get_document": [
+        "knowfeed.collect_ops",
+        "knowfeed.receipt_review"
+    ],
+    "list_document_versions": [
+        "knowfeed.collect_ops",
+        "knowfeed.receipt_review"
+    ],
+    "get_artifact": [
+        "knowfeed.collect_ops",
+        "knowfeed.receipt_review"
+    ],
+    "list_crawl_job_artifacts": [
+        "knowfeed.collect_ops",
+        "knowfeed.receipt_review"
+    ],
+    "list_document_artifacts": [
+        "knowfeed.collect_ops",
+        "knowfeed.receipt_review"
+    ],
+    "list_document_version_artifacts": [
+        "knowfeed.collect_ops",
+        "knowfeed.receipt_review"
     ],
     "review_document": [
-        "knowfeed.quality"
+        "knowfeed.receipt_review"
     ],
     "review_document_version": [
-        "knowfeed.quality"
+        "knowfeed.receipt_review"
     ],
     "rebuild_search_index": [
         "knowfeed.operations"
@@ -152,24 +173,6 @@ ACTIONS = {
     ],
     "audit_opinion": [
         "knowfeed.audit"
-    ],
-    "support_read": [
-        "knowfeed.support"
-    ],
-    "support_reply": [
-        "knowfeed.support"
-    ],
-    "support_transfer": [
-        "knowfeed.support"
-    ],
-    "billing_read": [
-        "knowfeed.finance"
-    ],
-    "settlement": [
-        "knowfeed.finance"
-    ],
-    "refund": [
-        "knowfeed.finance"
     ],
     "system_settings": [
         "knowfeed.system"
@@ -185,30 +188,25 @@ ACTIONS = {
     ],
     "restore": [
         "knowfeed.operations"
-    ],
-    "assign": [
-        "knowfeed.manager"
-    ],
-    "reassign": [
-        "knowfeed.manager"
-    ],
-    "business_settings": [
-        "knowfeed.manager"
     ]
 }
 PAGES = {
     "supply-channels": [
-        "knowfeed.channels",
-        "knowfeed.quality"
+        "knowfeed.register",
+        "knowfeed.connect",
+        "knowfeed.trial",
+        "knowfeed.order",
+        "knowfeed.publish",
+        "knowfeed.source_review"
     ],
     "supply-sites": [
-        "knowfeed.channels"
+        "knowfeed.source_review"
     ],
     "supply-gaps": [
-        "knowfeed.collection"
+        "knowfeed.collect_ops"
     ],
     "supply-queue": [
-        "knowfeed.collection"
+        "knowfeed.collect_ops"
     ]
 }
-VERSION = "86dc86e1c0d85b5b949cba634adb179049bf2a0056ae39bc9c0e16e64257dcc6"
+VERSION = "fbb748af8ecbf3e71d98324ceac1da37fb1046425df3d24a173e441645abeacf"

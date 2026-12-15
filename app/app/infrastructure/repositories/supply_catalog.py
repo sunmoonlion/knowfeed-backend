@@ -65,6 +65,43 @@ PROCESS_QUEUE_NAME = "加工（上传的资料）"
 REGISTRATION_ACTIONS = ("register", "update", "site_found")
 
 
+async def _check_independence(session: AsyncSession, event: ChannelEvent) -> None:
+    """A role switch cannot make a contributor independent of the submitted material."""
+    submitted = await session.scalar(
+        select(SupplyChannelEvent.id)
+        .where(
+            SupplyChannelEvent.channel_id == event.channel_id,
+            SupplyChannelEvent.actor == event.actor[:255],
+            or_(
+                SupplyChannelEvent.action == "register",
+                and_(
+                    SupplyChannelEvent.action == "update",
+                    SupplyChannelEvent.detail["_needs_review"]
+                    .as_boolean()
+                    .is_not(False),
+                ),
+            ),
+        )
+        .limit(1)
+    )
+    trial = await session.scalar(
+        select(SupplyChannelTrial)
+        .where(SupplyChannelTrial.channel_id == event.channel_id)
+        .order_by(SupplyChannelTrial.created_at.desc(), SupplyChannelTrial.id.desc())
+        .limit(1)
+    )
+    if event.action == "approve" and (
+        trial is None
+        or str(trial.id) != event.detail.get("trial_id")
+        or trial.status != "ok"
+    ):
+        raise SupplyError(409, "trial_changed", "reload the latest trial before review")
+    if submitted or (trial is not None and trial.requested_by == event.actor[:255]):
+        raise SupplyError(
+            403, "independent_review_required", "an independent reviewer is required"
+        )
+
+
 def _event_row(event: ChannelEvent) -> SupplyChannelEvent:
     return SupplyChannelEvent(
         id=uuid.UUID(event.id),
@@ -183,6 +220,8 @@ class SqlCatalogRepository:
                     raise SupplyError(
                         409, "channel_changed", "reload the channel before saving"
                     )
+                if event.action in ("approve", "reject"):
+                    await _check_independence(session, event)
                 await session.execute(
                     update(SupplyChannel)
                     .where(SupplyChannel.id == channel.id)
@@ -314,7 +353,9 @@ class SqlCatalogRepository:
             rows = await session.execute(
                 select(SupplyChannelTrial)
                 .where(SupplyChannelTrial.channel_id == channel_id)
-                .order_by(SupplyChannelTrial.created_at.desc())
+                .order_by(
+                    SupplyChannelTrial.created_at.desc(), SupplyChannelTrial.id.desc()
+                )
                 .limit(limit)
             )
             return [_trial(r) for r in rows.scalars()]
@@ -325,6 +366,8 @@ class SqlCatalogRepository:
 
     async def add_trial(self, trial: Trial) -> None:
         async with self._sessions()() as session, session.begin():
+            # Serialize a new trial with the check in save_channel.
+            await session.get(SupplyChannel, trial.channel_id, with_for_update=True)
             session.add(
                 SupplyChannelTrial(
                     id=uuid.UUID(trial.id),

@@ -203,11 +203,11 @@ async def test_wind_registration_trial_approval_and_updates_preserve_private_sco
     for change in ({"license": "sale"}, {"zone": "disclosure"}):
         with pytest.raises(SupplyError) as exc:
             await desk.catalog.review(
-                "wind", "approve", actor="operator", reason="synthetic", **change
+                "wind", "approve", actor="reviewer", reason="synthetic", **change
             )
         assert exc.value.code == "provider_scope_invalid"
     await desk.catalog.review(
-        "wind", "approve", actor="operator", reason="synthetic authorized account"
+        "wind", "approve", actor="reviewer", reason="synthetic authorized account"
     )
     for change in ({"license": "sale"}, {"max_running": 2}, {"readings": ("pages",)}):
         with pytest.raises(SupplyError) as exc:

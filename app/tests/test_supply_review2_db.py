@@ -46,7 +46,7 @@ async def test_1_a_disclosure_site_files_by_channel_config_never_by_user_prefill
     # 审核定为法定披露区，但渠道配置没写主体：放行时即被拒（三审第 14 条）
     with pytest.raises(SupplyError) as exc:
         await w.desk.catalog.review(
-            site.id, "approve", actor="op", reason="政府公报", zone="disclosure"
+            site.id, "approve", actor="reviewer", reason="政府公报", zone="disclosure"
         )
     assert exc.value.code == "subject_required"
     # 渠道配置写了主体：照渠道的描述交，用户预填的主体、类型一概不用
@@ -70,7 +70,7 @@ async def test_1_a_disclosure_site_files_by_channel_config_never_by_user_prefill
     trial = await w.desk.catalog.request_trial(site.id, actor="op", url=PAGE)
     await w.desk.trials.run(trial.id)
     await w.desk.catalog.review(
-        site.id, "approve", actor="op", reason="政府公报", zone="disclosure"
+        site.id, "approve", actor="reviewer", reason="政府公报", zone="disclosure"
     )
     _, items, _ = await w.submit_url("bob", PAGE, n=2)
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"

@@ -137,7 +137,7 @@ class WebWorld(World):
         trial = await self.desk.catalog.request_trial(site.id, actor="op", url=url)
         assert await self.desk.trials.run(trial.id) == "ok"
         await self.desk.catalog.review(
-            site.id, "approve", actor="op", reason="统计局官网", license=license
+            site.id, "approve", actor="reviewer", reason="统计局官网", license=license
         )
 
 
@@ -224,7 +224,7 @@ async def test_follow_links_takes_at_most_twenty_files_and_reports_the_rest(db):
 async def test_rejected_sites_and_unmet_conditions_end_url_items(db):
     w = WebWorld(db)
     site = await w.desk.catalog.ensure_site(PAGE)
-    await w.desk.catalog.review(site.id, "reject", actor="op", reason="不让采")
+    await w.desk.catalog.review(site.id, "reject", actor="reviewer", reason="不让采")
     _, items, _ = await w.submit_url("alice", PAGE)
     assert (items[0].status, items[0].reason) == ("unsatisfiable", "site_rejected")
     # 待审期间提的、要「可以出售」的：网站审过定了「只许本人用」，转「当前供给条件不满足」
@@ -459,13 +459,13 @@ async def test_review_6_changing_an_approved_registration_needs_review_again(db)
     assert await w.runner.run(other_job) == "held"
     # 要（重新）试采才能放行
     await refused(
-        w.desk.catalog.review("cninfo", "approve", actor="op", reason="复核"),
+        w.desk.catalog.review("cninfo", "approve", actor="reviewer", reason="复核"),
         409,
         "trial_required",
     )
     trial = await w.desk.catalog.request_trial("cninfo", KEY, actor="op")
     await w.desk.trials.run(trial.id)
-    await w.desk.catalog.review("cninfo", "approve", actor="op", reason="复核")
+    await w.desk.catalog.review("cninfo", "approve", actor="reviewer", reason="复核")
     assert (
         await sql(db, "SELECT status FROM supply_job WHERE id = :j", j=job) == "queued"
     )

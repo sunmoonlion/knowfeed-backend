@@ -315,7 +315,7 @@ async def test_a_url_subscription_watches_a_feed(db):
     assert await s.w.desk.trials.run(trial.id) == "ok"
     # 统计局官方发布：审核定为法定披露区，描述按渠道配置（主体是统计局的机构编号）
     await s.w.desk.catalog.review(
-        "stats-feed", "approve", actor="op", reason="官方", zone="disclosure"
+        "stats-feed", "approve", actor="reviewer", reason="官方", zone="disclosure"
     )
     sub = await s.create(
         by="url", urls=(FEED,), subjects=(), doc_types=(), readings=("original", "text")
@@ -364,7 +364,9 @@ async def _search_channel(s: Subs) -> None:
         "stats-search", actor="op", topic="工业"
     )
     assert await s.w.desk.trials.run(trial.id) == "ok"
-    await s.w.desk.catalog.review("stats-search", "approve", actor="op", reason="官方")
+    await s.w.desk.catalog.review(
+        "stats-search", "approve", actor="reviewer", reason="官方"
+    )
 
 
 async def test_topic_search_lists_candidates_and_picks_become_url_items(db):

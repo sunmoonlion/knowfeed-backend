@@ -3,35 +3,78 @@
 
 from __future__ import annotations
 
+import json
+import time
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
+import pytest
+from fastapi import Request
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 from test_supply_catalog_db import Desk
 from test_supply_db import KEY, World
 
 from app.domain.security import Principal
+from app.infrastructure.security.staff import authorize_action
 from app.interfaces.errors.exception_handlers import register_exception_handlers
 from app.interfaces.http.admin import supply as routes
 
 
-def operator() -> Principal:
+@pytest.fixture(autouse=True)
+def case_file(tmp_path, monkeypatch):
+    path = tmp_path / "cases.json"
+    monkeypatch.setenv("STAFF_CASES_FILE", str(path))
+    path.write_text(
+        json.dumps(
+            [
+                dict(
+                    app="knowfeed",
+                    action="review_channel",
+                    target={"channel_id": channel},
+                    assignee="casdoor/source_review",
+                    people={"casdoor/source_review": "reviewer"},
+                    excluded_people=["author", "tester"],
+                    expires_at=time.time() + 60,
+                )
+                for channel in ("sse", "wind")
+            ]
+        )
+    )
+
+
+def operator(request: Request) -> Principal:
+    role = {
+        "register_channel": "register",
+        "list_channels": "register",
+        "channel_detail": "register",
+        "request_trial": "trial",
+        "review_channel": "source_review",
+        "pending_sites": "source_review",
+        "set_channel_status": "publish",
+        "reorder_channels": "order",
+        "gaps": "collect_ops",
+        "queue": "collect_ops",
+        "jobs": "collect_ops",
+        "requeue_job": "collect_ops",
+    }[request.scope["endpoint"].__name__]
     now = datetime.now(UTC)
-    return Principal(
+    principal = Principal(
         actor_type="user",
-        subject="casdoor/op-1",
+        subject="casdoor/" + role,
         issuer="https://casdoor",
         app="knowfeed",
         surface="admin",
         audience="knowfeed-admin",
-        actor_id=uuid4(),
-        roles=("operator",),
+        actor_id=uuid5(NAMESPACE_URL, "casdoor/" + role),
+        roles=("knowfeed." + role,),
         authenticated_at=now,
         expires_at=now + timedelta(hours=1),
         policy_version="v1",
     )
+    authorize_action(request, principal)
+    return principal
 
 
 def client(desk: Desk | None = None) -> httpx.AsyncClient:
@@ -109,7 +152,7 @@ async def test_operators_register_trial_review_and_watch(db):
     assert detail.json()["events"][0] == {
         **detail.json()["events"][0],
         "action": "approve",
-        "actor": "casdoor/op-1",
+        "actor": "casdoor/source_review",
     }
 
     paused = await http.post(
@@ -215,7 +258,7 @@ async def test_wind_query_trial_uses_admin_http_worker_and_review(db):
     )
     assert trial.status_code == 202, trial.text
     assert trial.json()["key"]["source_query"] == query
-    assert trial.json()["requested_by"] == "casdoor/op-1"
+    assert trial.json()["requested_by"] == "casdoor/trial"
     assert not provider.calls
     assert await desk.trials.run(trial.json()["trial_id"]) == "ok"
     assert len(provider.calls) == 1

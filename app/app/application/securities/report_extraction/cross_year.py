@@ -132,7 +132,9 @@ def cross_check(
         ):
             # EPS is already denominated per share. Compare at the coarser printed precision.
             row_tolerance = (
-                Decimal(1).scaleb(max(a.as_tuple().exponent, b.as_tuple().exponent)) / 2
+                Decimal(1).scaleb(
+                    max(int(a.as_tuple().exponent), int(b.as_tuple().exponent))
+                ) / 2
                 if per_share(label)
                 else tolerance
             )

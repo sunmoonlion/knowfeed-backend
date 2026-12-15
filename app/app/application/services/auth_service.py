@@ -216,6 +216,28 @@ class AuthService:
             code="oidc_transaction_invalid",
         )
 
+    async def delegated_staff(self, claims: dict[str, Any]) -> BrowserSession:
+        """Only the supply desk's verified, audience-bound access claims enter here."""
+        if (
+            self.surface != "admin"
+            or not self._settings.data_desk_client
+            or claims.get("azp") != self._settings.data_desk_client
+            or claims.get("tokenType") != "access-token"
+            or claims.get("owner") != "sunmoon-staff"
+            or claims.get("isDeleted")
+            or claims.get("isForbidden")
+            or not isinstance(claims.get("name"), str)
+            or not claims["name"]
+        ):
+            raise ForbiddenError()
+        principal = await self._principal_from_verified_claims(claims)
+        return BrowserSession(
+            staff_org=claims["owner"],
+            staff_name=claims["name"],
+            principal=principal,
+            csrf_token=self._new_secret(),
+        )
+
     async def _principal_from_verified_claims(
         self, claims: dict[str, Any]
     ) -> Principal:

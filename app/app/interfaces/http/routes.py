@@ -5,6 +5,7 @@ from app.interfaces.http.admin.auth import router as admin_auth_router
 from app.interfaces.http.admin.diagnostics import router as admin_diagnostics_router
 from app.interfaces.http.admin.selection import router as staff_router
 from app.interfaces.http.admin.supply import router as admin_supply_router
+from app.interfaces.http.internal.data_desk import router as desk_router
 from app.interfaces.http.internal.delivery_metrics import (
     router as delivery_metrics_router,
 )
@@ -18,6 +19,7 @@ from app.interfaces.http.web.supply import router as web_supply_router
 router = APIRouter()
 router.include_router(admin_auth_router)
 router.include_router(staff_router)
+router.include_router(desk_router)
 router.include_router(web_auth_router)
 router.include_router(admin_diagnostics_router)
 router.include_router(admin_supply_router)

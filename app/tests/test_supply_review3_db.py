@@ -261,7 +261,7 @@ async def test_item_4_14_18_catalog_update_fields_and_disclosure_subject_and_sit
     assert await w.desk.trials.run(trial.id) == "ok"
     await refused(
         w.desk.catalog.review(
-            site.id, "approve", actor="op", reason="官网", zone="disclosure"
+            site.id, "approve", actor="reviewer", reason="官网", zone="disclosure"
         ),
         422,
         "subject_required",
@@ -304,7 +304,9 @@ async def test_item_5_search_channel_pause_or_disable_settles_searching_rounds(d
     s.w.http.pages[url] = html('<a href="/r/1.html">工业一</a>', url)
     t = await s.w.desk.catalog.request_trial("stats-search", actor="op", topic="工业")
     assert await s.w.desk.trials.run(t.id) == "ok"
-    await s.w.desk.catalog.review("stats-search", "approve", actor="op", reason="官方")
+    await s.w.desk.catalog.review(
+        "stats-search", "approve", actor="reviewer", reason="官方"
+    )
 
     # 发起一次搜索后暂停该搜索渠道：search 立即收口，不再占 open_searches 名额
     search = await s.searches.start("alice", "工业", (), 5)
@@ -434,7 +436,9 @@ async def test_item_8_concurrent_search_pick_and_subscription_create_only_confir
     s.w.http.pages[url] = html('<a href="/r/1.html">工业一</a>', url)
     t = await s.w.desk.catalog.request_trial("stats-search", actor="op", topic="工业")
     await s.w.desk.trials.run(t.id)
-    await s.w.desk.catalog.review("stats-search", "approve", actor="op", reason="官方")
+    await s.w.desk.catalog.review(
+        "stats-search", "approve", actor="reviewer", reason="官方"
+    )
 
     search = await s.searches.start("alice", "工业", (), 5)
     await s.run_all()
@@ -524,7 +528,7 @@ async def test_item_13_concurrent_url_submit_and_site_approve_never_strands_item
     # 并发执行：一边 approve 网站，另一边提交该网站上的 URL 需求
     _, (demand, _, _) = await asyncio.gather(
         w.desk.catalog.review(
-            site.id, "approve", actor="op", reason="官网", license="self"
+            site.id, "approve", actor="reviewer", reason="官网", license="self"
         ),
         w.submit_url("alice", PAGE),
     )
