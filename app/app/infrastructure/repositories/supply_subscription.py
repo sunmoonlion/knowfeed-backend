@@ -57,6 +57,7 @@ from app.infrastructure.repositories.supply import (
     settle_rows,
     submit_in,
 )
+from app.infrastructure.repositories.supply_notices import window_closed
 
 
 def _subscription(row: SupplySubscription) -> Subscription:
@@ -319,6 +320,7 @@ class SqlSubscriptionRepository:
                 .where(
                     SupplySubscription.id == uuid.UUID(sub.id),
                     SupplySubscription.round_id.is_(None),
+                    SupplySubscription.revision == sub.revision,
                     SupplySubscription.status == "active",
                 )
                 .with_for_update()
@@ -329,6 +331,7 @@ class SqlSubscriptionRepository:
                 SupplySubscriptionRound(
                     id=uuid.UUID(round_.id),
                     subscription_id=uuid.UUID(sub.id),
+                    edition=row.revision,
                     started_at=round_.started_at,
                     found=0,
                     taken=0,
@@ -531,6 +534,7 @@ class SqlSubscriptionRepository:
                     note=round_.note,
                 )
             )
+            await window_closed(session, uuid.UUID(round_.id))
             row.round_id = None
             row.last_checked_at = at
             row.next_check_at = next_check_at

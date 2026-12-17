@@ -435,6 +435,8 @@ class SupplySubscriptionRound(Base):
 
     __tablename__ = "supply_subscription_round"
 
+    edition: Mapped[int | None] = mapped_column(BigInteger)
+
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     subscription_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("supply_subscription.id"), nullable=False

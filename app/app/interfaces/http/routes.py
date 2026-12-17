@@ -9,6 +9,7 @@ from app.interfaces.http.internal.data_desk import router as desk_router
 from app.interfaces.http.internal.delivery_metrics import (
     router as delivery_metrics_router,
 )
+from app.interfaces.http.internal.owner_notices import router as notices_router
 from app.interfaces.http.internal.owner_subscriptions import (
     router as subscriptions_router,
 )
@@ -33,3 +34,4 @@ router.include_router(web_cross_app_router)
 router.include_router(web_supply_router)
 router.include_router(info_router, dependencies=[Depends(require_knowfeed_admin)])
 router.include_router(subscriptions_router)
+router.include_router(notices_router)

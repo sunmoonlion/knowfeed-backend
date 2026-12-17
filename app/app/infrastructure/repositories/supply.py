@@ -48,6 +48,7 @@ from app.infrastructure.models.supply import (
     SupplySearch,
     SupplyWebSubmission,
 )
+from app.infrastructure.repositories.supply_notices import demand_changed
 from app.infrastructure.repositories.supply_status import enqueue_status
 
 JOB_TOPIC = "knowfeed.supply.job.v1"
@@ -449,7 +450,19 @@ class SqlSupplyRepository:
         已有的那张（独立审第 15 条），不报 500。"""
         try:
             async with self._sessions()() as session, session.begin():
-                return await submit_in(session, demand, items, jobs, links, quota)
+                created = await submit_in(session, demand, items, jobs, links, quota)
+                # Some demands finish immediately, with no later job callback.
+                terminal = await session.scalar(
+                    select(SupplyDemandItem.id)
+                    .where(
+                        SupplyDemandItem.demand_id == uuid.UUID(demand.id),
+                        SupplyDemandItem.status.in_(tuple(TERMINAL)),
+                    )
+                    .limit(1)
+                )
+                if terminal and demand.proposer != "subscription":
+                    await demand_changed(session, uuid.UUID(demand.id))
+                return created
         except IntegrityError:
             raise SupplyError(
                 409, "demand_exists", "a demand with this key exists"

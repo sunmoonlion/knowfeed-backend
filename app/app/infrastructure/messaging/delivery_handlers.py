@@ -73,7 +73,11 @@ async def notify_demand_status(session, payload):
 
 
 def get_delivery_handlers() -> dict[str, Handler]:
+    from app.infrastructure.messaging.supply_inbox import notify_owner
+    from app.infrastructure.repositories.supply_notices import TOPIC
+
     return {
+        TOPIC: notify_owner,
         "knowfeed.crawl.v1": crawl,
         "knowfeed.index.v1": index,
         "knowfeed.distribution.dispatch.v1": settle_retired_distribution,

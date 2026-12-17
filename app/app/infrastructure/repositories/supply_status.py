@@ -20,6 +20,7 @@ from app.domain.supply.status_event import (
 )
 from app.infrastructure.messaging.durable_tasks import enqueue_task
 from app.infrastructure.models.supply import SupplyDemand, SupplyDemandItem
+from app.infrastructure.repositories.supply_notices import demand_changed
 
 STATUS_TOPIC = "knowfeed.supply.demand.status.v1"
 NOTIFIED_APPS = ("knowbench", "knowlab")
@@ -32,7 +33,10 @@ async def enqueue_status(
     sent = 0
     for demand_id in sorted(set(demand_ids), key=str):
         demand = await session.get(SupplyDemand, demand_id)
-        if demand is None or demand.app not in NOTIFIED_APPS:
+        if demand is None:
+            continue
+        await demand_changed(session, demand_id)
+        if demand.app not in NOTIFIED_APPS:
             continue
         rows = (
             await session.execute(

@@ -72,8 +72,10 @@ def test_one_linear_canonical_migration_chain() -> None:
         "20261128_0027_quarantine_unattributed_receipts.py",
         "20261215_0028_identity_binding.py",
         "20261215_0029_data_desk.py",
+        "20261218_0030_supply_notice.py",
     ]
     contents = [path.read_text() for path in revisions]
+    assert 'down_revision = "20261215_0029"' in contents[-1]
     assert sum("down_revision = None" in content for content in contents) == 1
     assert 'down_revision = "20260706_0001"' in contents[1]
     assert 'down_revision = "20260707_0002"' in contents[2]
@@ -132,7 +134,9 @@ def test_package_version_matches_the_formal_release() -> None:
     assert "dev0" not in project
 
     # uv.lock 与 pyproject 必须同步，否则 Dockerfile 的 `uv sync --frozen` 会失败
-    name = re.search(r'^name = "(.+?)"', project, re.M).group(1)
+    match = re.search(r'^name = "(.+?)"', project, re.M)
+    assert match is not None
+    name = match.group(1)
     lock = (ROOT / "uv.lock").read_text()
     assert re.search(rf'name = "{re.escape(name)}"\nversion = "2\.0\.0"\n', lock)
 
