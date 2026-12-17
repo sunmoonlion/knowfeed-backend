@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     service_name: str = "knowfeed-backend"
     deployment_id: str = "local"
     data_desk_client: str = ""
+    knowservice_user_audience: str = ""
+    subscription_library_client: str = ""
     app_slug: str = "knowfeed"
 
     # 跨应用跳转（app/domain/cross_app.py）。都可不配：不配就是不带人来、也不带人去。

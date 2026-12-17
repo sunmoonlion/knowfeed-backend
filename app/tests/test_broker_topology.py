@@ -30,6 +30,8 @@ def test_topology_mode_preserves_contract(monkeypatch, predeclared):
     assert queue.name == queue.exchange.name == queue.routing_key
     assert queue.exchange.type == "direct"
     assert app.conf.worker_enable_remote_control
+    assert app.control.mailbox.queue_exclusive
+    assert app.conf.event_queue_exclusive
     if predeclared:
         assert app.conf.broker_transport_options == {"confirm_publish": True}
         for task in ("app.tasks.ping", "celery.backend_cleanup"):

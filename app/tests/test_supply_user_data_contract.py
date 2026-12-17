@@ -315,3 +315,36 @@ def test_q1_wrapped_parent_equity_does_not_consume_total_equity(
             "standard": facts.standard,
         }
     )
+
+
+async def test_exact_subscription_receipt_from_provider():
+    pin = "b3c3341c-9db5-44b3-b527-6ac7b1738d3c"
+    receipt = {
+        "subscription_id": pin,
+        "revision": 3,
+        "by": "topic",
+        "starts_on": "2026-12-01",
+        "ends_on": "2026-12-31",
+        "purpose": "Research",
+        "subjects": [],
+        "doc_types": [],
+        "urls": [],
+        "topic": "Public data",
+        "pick_each_round": True,
+        "created_at": "2026-12-01T00:00:00Z",
+    }
+    validator("SubscriptionRead").validate(receipt)
+
+    async def receive(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path.endswith(f"/service/subscriptions/{pin}/revisions/3")
+        assert request.url.params["subject"] == "alice"
+        return httpx.Response(200, json=receipt)
+
+    client = HttpKnowbase(
+        "https://knowbase.internal",
+        Token(),
+        5.0,
+        transport=httpx.MockTransport(receive),
+    )
+    assert await client.check_subscription(pin, 3, "alice") == receipt

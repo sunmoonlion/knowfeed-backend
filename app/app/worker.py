@@ -57,6 +57,9 @@ def configure_celery(*, require_broker: bool = False) -> bool:
     )
 
     celery_app.conf.update(
+        # RabbitMQ 4.3 rejects transient shared control and event queues.
+        control_queue_exclusive=True,
+        event_queue_exclusive=True,
         broker_url=broker,
         result_backend=result_backend or None,
         task_default_queue=queue,
