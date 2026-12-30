@@ -51,6 +51,53 @@ async def test_check_only_matching_revision_and_do_not_dispatch(db, monkeypatch)
         assert ended.state == "cancelled" and ended.next_at is None
 
 
+async def test_future_order_rechecks_permission_before_showing_next_window(
+    db, monkeypatch
+):
+    subs = Subs(db)
+    row = await subs.create(starts_on=subs.today + timedelta(days=2))
+    monkeypatch.setattr(index, "today_of", lambda _now: subs.today)
+    check = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        index, "get_knowbase_supply", lambda: SimpleNamespace(check_subscription=check)
+    )
+    pin = UUID(row.id)
+    async with db() as s:
+        [missing] = (
+            await index.read_subscriptions(s, "alice", "attention", 1, None)
+        ).items
+        assert missing.state == "permission" and missing.next_at is None
+        check.assert_awaited_once_with(row.id, row.revision, "alice")
+        check.side_effect = TimeoutError()
+        [unknown] = (await index.read_subscriptions(s, "alice", None, 1, pin)).items
+        assert unknown.state == "unverified" and unknown.next_at is None
+        check.side_effect = index.SupplyError(403, "subscription_not_started", "early")
+        [future] = (await index.read_subscriptions(s, "alice", None, 1, pin)).items
+        assert future.state == "scheduled" and future.next_at is not None
+        assert future.next_at == row.next_check_at
+        assert future.revision not in {missing.revision, unknown.revision}
+        assert not (await index.read_subscriptions(s, "alice", "active", 1, None)).items
+        check.side_effect = index.SupplyError(403, "service_scope_denied", "denied")
+        [denied] = (await index.read_subscriptions(s, "alice", None, 1, pin)).items
+        assert denied.state == "unverified" and denied.next_at is None
+        check.side_effect = None
+        check.return_value = dict(row.scope(), subjects=["other"])
+        [mismatch] = (await index.read_subscriptions(s, "alice", None, 1, pin)).items
+        assert mismatch.state == "unverified" and mismatch.next_at is None
+        check.return_value = row.scope()
+        [pending] = (await index.read_subscriptions(s, "alice", None, 1, pin)).items
+        assert pending == future
+        check.return_value = {"status": "expired"}
+        [expired] = (await index.read_subscriptions(s, "alice", None, 1, pin)).items
+        assert expired.state == "permission" and expired.next_at is None
+        monkeypatch.setattr(index, "today_of", lambda _now: row.starts_on)
+        check.side_effect = index.SupplyError(403, "subscription_not_started", "early")
+        [disputed] = (await index.read_subscriptions(s, "alice", None, 1, pin)).items
+        assert disputed.state == "unverified" and disputed.next_at is None
+    assert await subs.repo.get(row.id) == row
+    assert await subs.repo.rounds(row.id, 10) == []
+
+
 def test_website_summary_never_includes_path_or_query():
     row = index.Order(
         by="url", urls=["https://example.org/private?link=secret"], purpose="Website"

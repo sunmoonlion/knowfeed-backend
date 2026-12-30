@@ -30,23 +30,26 @@ async def _status(row: Order, today: date, gate: asyncio.Semaphore) -> str:
         return row.status
     if row.ends_on < today:
         return "expired"
-    if today < row.starts_on:
-        return "scheduled" if row.status == "active" else row.status
+    upcoming = today < row.starts_on
+    state = "scheduled" if upcoming and row.status == "active" else row.status
     try:
         async with gate, asyncio.timeout(2):
             receipt = await get_knowbase_supply().check_subscription(
                 str(row.id), row.revision, row.owner_subject
             )
-    except (SupplyError, RuntimeError, TimeoutError, httpx.HTTPError, OSError):
+    except SupplyError as exc:
+        # KnowBase checks the exact permission before reporting its start date.
+        if upcoming and exc.status == 403 and exc.code == "subscription_not_started":
+            return state
         return "unverified"
-    if receipt is None:
+    except (RuntimeError, TimeoutError, httpx.HTTPError, OSError):
+        return "unverified"
+    if receipt is None or receipt.get("status") == "expired":
         # A withdrawn permission is not proof of cancellation of the subscription.
-        return "permission"
-    if receipt.get("status") == "expired":
         return "permission"
     if any(receipt.get(k) != v for k, v in _subscription(row).scope().items()):
         return "unverified"
-    return row.status
+    return state
 
 
 def _name(row: Order) -> str:
