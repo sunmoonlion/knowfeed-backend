@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -61,12 +62,20 @@ async def test_crawl_request_persists_intent_and_manual_creation_stays_manual(db
         assert await sql(db, "SELECT count(*) FROM outbox_message") == 2
 
 
-async def test_crawl_intent_failure_rolls_back_the_job(db, monkeypatch):
+@pytest.mark.parametrize("missing", [True, False])
+async def test_crawl_intent_failure_rolls_back_the_job(db, monkeypatch, missing):
     async def fail(*args, **kwargs):
         raise RuntimeError("outbox unavailable")
 
-    monkeypatch.setattr(service, "enqueue_task", fail)
-    with pytest.raises(RuntimeError):
+    info = db.kw["info"]
+    if missing:
+        monkeypatch.delitem(info, "task_delivery")
+    else:
+        monkeypatch.setitem(
+            info, "task_delivery", replace(info["task_delivery"], enqueue=fail)
+        )
+    expected = "Missing transaction delivery port" if missing else "outbox unavailable"
+    with pytest.raises(RuntimeError, match=expected):
         async with db() as s:
             await service.create_crawl_job(
                 s,
@@ -300,7 +309,7 @@ async def test_rebuild_enqueue_failure_rolls_back_all_commands(db, monkeypatch):
         enabled = True
         index_name = "isolated-test-index"
 
-    original = service.enqueue_task
+    original = db.kw["info"]["task_delivery"].enqueue
     calls = 0
 
     async def fail_second(*args, **kwargs):
@@ -311,7 +320,10 @@ async def test_rebuild_enqueue_failure_rolls_back_all_commands(db, monkeypatch):
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(service, "get_info_search_index", Search)
-    monkeypatch.setattr(service, "enqueue_task", fail_second)
+    info = db.kw["info"]
+    monkeypatch.setitem(
+        info, "task_delivery", replace(info["task_delivery"], enqueue=fail_second)
+    )
     with pytest.raises(RuntimeError, match="outbox unavailable"):
         async with db() as s:
             await service.rebuild_search_index(s, limit=10)

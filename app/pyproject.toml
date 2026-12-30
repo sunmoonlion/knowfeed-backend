@@ -97,8 +97,6 @@ forbidden_modules = [
 ]
 # 旧账的放行清单：只减不增，还掉一条删一条。
 ignore_imports = [
-    # 模板带来的（三个后端一样）：可靠投递的旧路径，只为部署目录里的集成测试留着。账本 H15。
-    "app.application.services.durable_tasks -> app.infrastructure.messaging.durable_tasks",
     # 本仓的（2026-09-13 之前）：采集服务与它的投递。账本 A7 乙。
     "app.application.services.info_crawl_service -> app.infrastructure.external.crawl_http",
     "app.application.services.info_crawl_service -> app.infrastructure.messaging.durable_delivery",

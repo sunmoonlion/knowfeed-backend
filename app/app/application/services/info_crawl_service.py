@@ -17,11 +17,9 @@ from app.application.audit_context import get_context
 from app.application.collectors import CollectorAdapter
 from app.application.collectors import get_collector_adapter as _build_collector_adapter
 from app.application.collectors.base import parse_published_at
+from app.application.dto.outbox import OutboxEvent
 from app.application.errors.exceptions import ConcurrencyConflictError
-from app.application.services.durable_tasks import (
-    assert_execution_current,
-    enqueue_task,
-)
+from app.application.ports.delivery import delivery_for
 from app.domain.info_identity_v1 import identity_key_v1, normalize_url_v1
 from app.infrastructure.external.crawl_http import fetch_crawl_url
 from app.infrastructure.messaging.durable_delivery import DeliveryLeaseLost
@@ -499,12 +497,14 @@ async def create_crawl_job(
 
 async def _enqueue_crawl(session: AsyncSession, job: CrawlJob) -> None:
     generation = int((job.request or {}).get("delivery_generation", 0))
-    await enqueue_task(
+    await delivery_for(session).enqueue(
         session,
-        topic="knowfeed.crawl.v1",
-        key=str(job.id),
-        payload={"job_id": str(job.id)},
-        deduplication_key=f"info.crawl:{job.id}:v1:{generation}",
+        OutboxEvent(
+            topic="knowfeed.crawl.v1",
+            aggregate_key=str(job.id),
+            payload={"job_id": str(job.id)},
+            deduplication_key=f"info.crawl:{job.id}:v1:{generation}",
+        ),
     )
 
 
@@ -1117,12 +1117,14 @@ async def index_document_version(
 async def _enqueue_index_document_version(
     session: AsyncSession, document_version_id: uuid.UUID
 ) -> None:
-    await enqueue_task(
+    await delivery_for(session).enqueue(
         session,
-        topic="knowfeed.index.v1",
-        key=str(document_version_id),
-        payload={"document_version_id": str(document_version_id)},
-        deduplication_key=f"info.index:{document_version_id}:v1",
+        OutboxEvent(
+            topic="knowfeed.index.v1",
+            aggregate_key=str(document_version_id),
+            payload={"document_version_id": str(document_version_id)},
+            deduplication_key=f"info.index:{document_version_id}:v1",
+        ),
     )
 
 
@@ -1162,12 +1164,14 @@ async def rebuild_search_index(
         result["next_cursor"] = version_ids[-1]
     request_id = uuid.uuid4()
     for version_id in version_ids:
-        await enqueue_task(
+        await delivery_for(session).enqueue(
             session,
-            topic="knowfeed.index.v1",
-            key=str(version_id),
-            payload={"document_version_id": str(version_id)},
-            deduplication_key=f"info.reindex:{request_id}:{version_id}",
+            OutboxEvent(
+                topic="knowfeed.index.v1",
+                aggregate_key=str(version_id),
+                payload={"document_version_id": str(version_id)},
+                deduplication_key=f"info.reindex:{request_id}:{version_id}",
+            ),
         )
     await session.commit()
     result["queued"] = len(version_ids)
@@ -1199,7 +1203,7 @@ async def _process_admitted_crawl_job(
 
     if job.status in {"succeeded", "failed"}:
         return job
-    await assert_execution_current(session)
+    await delivery_for(session).check_lease(session)
 
     source = await session.get(InfoSource, job.source_id) if job.source_id else None
     source_code = _source_code(source)
