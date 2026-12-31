@@ -48,7 +48,7 @@ class PerCopyKnowbase(FakeKnowbase):
         self.results[grant_id] = "ready"
         return {}
 
-    async def write_facts(self, grant_id, processor_version, raw, standard):
+    async def write_facts(self, grant_id, processor_version, raw, *, problems):
         owner = self.holder(grant_id, "table")
         self.writes.append((owner, "table"))
         self.ready.setdefault(owner, set()).add("table")
@@ -121,11 +121,11 @@ async def test_authorization_revoked_after_pages_preserves_success_and_other_own
     w = await world(db)
     write = w.knowbase.write_facts
 
-    async def denied_for_alice(grant_id, processor_version, raw, standard):
+    async def denied_for_alice(grant_id, processor_version, raw, *, problems):
         if w.knowbase.holder(grant_id, "table") == "alice":
             w.knowbase.results[grant_id] = "withdrawn"
             raise SupplyError(403, "grant_revoked", "synthetic revocation")
-        return await write(grant_id, processor_version, raw, standard)
+        return await write(grant_id, processor_version, raw, problems=problems)
 
     w.knowbase.write_facts = denied_for_alice
     a, items, _ = await w.submit()

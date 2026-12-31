@@ -25,7 +25,7 @@ _PREFIX = re.compile(
 )
 _PAREN = re.compile(r"[（(][^（）()]*(填列|或股东权益|或股本|元/股)[^（）()]*[)）]?")
 _PUNCTUATION = re.compile(r"[（）()“”\"－\-\s:：]")
-_MIN_PREFIX_MATCH = 10
+_PAGE_HEADER = re.compile(r".*报告$|^项目|^月[）)]")
 
 # 年报里常见、而目录的中文名没有覆盖的叫法
 ALIASES: dict[str, dict[str, str]] = {
@@ -38,8 +38,6 @@ ALIASES: dict[str, dict[str, str]] = {
         "归属于母公司股东的权益合计": "total_parent_equity",
         "负债和股东权益总计": "total_liab_equity",
         "负债及股东权益总计": "total_liab_equity",
-        # 「负债和所有者权益（或股东权益）／总计」的「总计」折到了下一页
-        "负债和股东权益": "total_liab_equity",
     },
     "income_statement": {
         "归属于母公司股东的净利润": "parent_netprofit",
@@ -49,6 +47,7 @@ ALIASES: dict[str, dict[str, str]] = {
         "汇率变动对现金及现金等价物的影响": "rate_change_effect",
         "年初现金及现金等价物余额": "begin_cce",
         "年末现金及现金等价物余额": "end_cce",
+        "购建固定资产、无形资产和其他长期资产所支付的现金": "construct_long_asset",
     },
 }
 
@@ -75,17 +74,6 @@ def catalog_names(statement: str, *, include_per_share: bool = False) -> dict[st
     return names
 
 
-def match(names: dict[str, str], label: str) -> str | None:
-    key = normalize(label)
-    if key in names:
-        return names[key]
-    if len(key) >= _MIN_PREFIX_MATCH:
-        hits = {f for name, f in names.items() if name.startswith(key)}
-        if len(hits) == 1:
-            return hits.pop()
-    return None
-
-
 def resolve(
     statement: str, rows: Sequence[ExtractedRow], *, include_per_share: bool = False
 ) -> Resolution:
@@ -108,22 +96,33 @@ def resolve(
     for i, row in enumerate(rows):
         if row.current is None and row.prior is None:
             continue
-        before, after = text_at(i - 1), text_at(i + 1)
-        own = strip_note(row.label)
-        options: list[tuple[str, tuple[int, ...]]] = []
+        # 换页时只跨过可辨认的页眉和列标题，绝不跨越另一行金额。
+        tail = i + 1
+        while (
+            tail < len(rows)
+            and tail <= i + 3
+            and rows[tail].page == row.page + 1
+            and _PAGE_HEADER.match(text_at(tail))
+        ):
+            tail += 1
+        before, after = text_at(i - 1), text_at(tail)
+        own = row.label
+        options: list[tuple[int, ...]] = []
         # 三行科目必须先看完整名称。否则「归属于母公司所有者权益（或 / 数字 /
         # 股东权益）合计」会先被后半段认成总权益；与真正总权益重复后两行均被丢弃。
         if before and after:
-            options.append((before + own + after, (i - 1, i + 1)))
+            options.append((i - 1, tail))
         if before:
-            options.append((before + own, (i - 1,)))
+            options.append((i - 1,))
         if after:
-            options.append((own + after, (i + 1,)))
-        options.append((own, ()))
+            options.append((tail,))
+        options.append(())
         exact = names.get(normalize(own)) if own else None
         name, taken = None, ()
-        for candidate, neighbours in options:
-            matched = match(names, candidate) if candidate else None
+        for neighbours in options:
+            indexes = sorted((*neighbours, i))
+            cleaned = "".join(strip_note(rows[j].label) for j in indexes)
+            matched = names.get(normalize(cleaned)) if cleaned else None
             if matched is None:
                 continue
             if neighbours and matched == exact:
@@ -137,7 +136,15 @@ def resolve(
         found[name] = (
             None
             if name in found
-            else ResolvedLine(name, row, 1 + len(taken), candidate)
+            else ResolvedLine(
+                name,
+                row,
+                1 + len(taken),
+                "".join(rows[j].label for j in indexes),
+                tuple((rows[j].page, j + 1, rows[j].label) for j in sorted((*taken, i)))
+                if taken
+                else (),
+            )
         )
     return Resolution(
         {k: v for k, v in found.items() if v is not None},

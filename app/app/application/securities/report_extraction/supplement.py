@@ -5,7 +5,7 @@
 折耗、生产性生物资产折旧）、使用权资产折旧、无形资产摊销、长期待摊费用摊销。科目名折行时
 把相邻没有数的那一行拼上。认不出的不猜，照实记原因。
 
-单位：补充资料下面写了就用它，没写就沿用同一份报告的合并现金流量表的单位。
+补充资料保留自己的表头依据，没写单位的项目待核。
 """
 
 from __future__ import annotations
@@ -18,13 +18,13 @@ from decimal import Decimal
 from app.application.securities.report_extraction.layout import (
     CJK,
     STRONG,
+    UnitHeader,
     amount,
     columns,
     is_number,
     join_split_numbers,
     lines_of,
     text_of,
-    unit_in,
 )
 from app.domain.securities.report_statements import PageWords, Word
 
@@ -60,10 +60,14 @@ class SupplementRow:
 @dataclass
 class Supplement:
     start_page: int | None = None
-    unit: str | None = None
+    header: UnitHeader = field(default_factory=UnitHeader)
     rows: list[SupplementRow] = field(default_factory=list)
     found: dict[str, SupplementRow] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
+
+    @property
+    def unit(self) -> str | None:
+        return self.header.unit
 
 
 def field_of(label: str) -> str | None:
@@ -91,8 +95,8 @@ def extract_supplement(pages: Iterable[PageWords]) -> Supplement:
             if in_header:
                 if any(is_number(w.text) and STRONG.search(w.text) for w in line):
                     in_header = False
-                elif out.unit is None:
-                    out.unit = unit_in(raw)
+                else:
+                    out.header.observe(raw)
             lines.append((page.page_number, line))
         if out.start_page is not None and (
             page.page_number - out.start_page >= MAX_SUPPLEMENT_PAGES

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from app.domain.securities.report_statements import Word
@@ -46,10 +47,10 @@ _TOUCHING = 1.0  # 两个词的间隙不超过这么多点，算贴在一起
 CJK = re.compile(r"[一-鿿]")
 
 _UNIT_LINE = re.compile(
-    r"单位为?[:：]?(人民币)?(百万元|千元|万元|元)|人民币(百万元|千元|万元|元)"
+    r"单位为?[:：]?(人民币)?(百万元|亿元|千元|万元|元)|人民币(百万元|亿元|千元|万元|元)"
 )
 # 有的年报只在财务报表开头说一次「财务附注中报表的单位为：千元」
-_DECLARED = re.compile(r"报表的?单位为?[:：]?(人民币)?(百万元|千元|万元|元)")
+_DECLARED = re.compile(r"报表的?单位为?[:：]?(人民币)?(百万元|亿元|千元|万元|元)")
 _NUMBERING = re.compile(
     r"^(\d+[、.．]|[（(][一二三四五六七八九十\d]+[)）]|[一二三四五六七八九十]+、)"
 )
@@ -122,6 +123,66 @@ def statement_of(title: str) -> tuple[str | None, bool]:
     if both:
         return COMBINED_NAME[both.group(2)], True
     return WANTED.get(title), False
+
+
+_CURRENCIES = {
+    "人民币": "CNY",
+    "元": "CNY",
+    "美元": "USD",
+    "美金": "USD",
+    "港币": "HKD",
+    "港元": "HKD",
+    "欧元": "EUR",
+    "日元": "JPY",
+    "CNY": "CNY",
+    "RMB": "CNY",
+    "USD": "USD",
+    "HKD": "HKD",
+    "EUR": "EUR",
+    "JPY": "JPY",
+}
+_CURRENCY = re.compile(
+    r"币种[:：]?(人民币|美元|美金|港币|港元|欧元|日元|[A-Z]{3}|元|.)"
+)
+
+
+@dataclass
+class UnitHeader:
+    """Collect all declarations before numeric rows, including a separate currency line."""
+
+    units: set[str] = field(default_factory=set)
+    currencies: set[str] = field(default_factory=set)
+
+    def observe(self, text: str) -> None:
+        for found in _UNIT_LINE.finditer(text):
+            self.units.add(found.group(2) or found.group(3))
+            if "人民币" in found.group():
+                self.currencies.add("CNY")
+        for token in _CURRENCY.findall(text):
+            self.currencies.add(_CURRENCIES.get(token, "XXX"))
+        # 单位直接写「美元」时没有另印币种，也不能当人民币。
+        for token in re.findall(r"单位为?[:：]?(美元|港币|港元|欧元|日元)", text):
+            self.currencies.add(_CURRENCIES[token])
+            self.units.add("元")
+
+    @property
+    def conflict(self) -> bool:
+        return len(self.units) > 1 or len(self.currencies) > 1
+
+    @property
+    def unit(self) -> str | None:
+        return next(iter(self.units)) if len(self.units) == 1 else None
+
+    @property
+    def printed_units(self) -> str:
+        terms = "、".join(sorted(self.units))
+        return terms if 0 < len(terms) <= 8 else "待核"
+
+    @property
+    def currency(self) -> str:
+        if len(self.currencies) > 1:
+            return "XXX"
+        return next(iter(self.currencies), "CNY" if self.unit else "XXX")
 
 
 def unit_in(text: str) -> str | None:

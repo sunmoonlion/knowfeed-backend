@@ -474,7 +474,8 @@ class Knowbase(Protocol):
         grant_id: str,
         processor_version: str,
         raw: list[dict[str, object]],
-        standard: list[dict[str, object]],
+        *,
+        problems: list[str],
     ) -> dict[str, Any]: ...
 
 

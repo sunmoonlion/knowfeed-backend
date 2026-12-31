@@ -14,12 +14,13 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from statement_support import mapped
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 
 from app.application.supply.demands import DemandService
 from app.application.supply.jobs import JobRunner
-from app.application.supply.processing import FIELD_TO_CODE, statements_from_pages
+from app.application.supply.processing import statements_from_pages
 from app.application.supply.scheduler import Scheduler
 from app.domain.processing_order import ProcessingOrder
 from app.domain.securities.report_statements import PageWords, Word
@@ -146,9 +147,9 @@ class FakeKnowbase:
         self.calls.append(("failed", kind))
         return {}
 
-    async def write_facts(self, grant_id, processor_version, raw, standard):
+    async def write_facts(self, grant_id, processor_version, raw, *, problems):
         self.results[grant_id] = "ready"
-        self.calls.append(("facts", (raw, standard)))
+        self.calls.append(("facts", (raw, problems)))
         return {}
 
 
@@ -276,18 +277,18 @@ def test_annual_statements_become_raw_and_standard_facts():
     ]
     assert all(str(r["label"]).strip() for r in facts.raw)
     by_code = {
-        (s["code"], s["period_end"]): Decimal(s["value"]) for s in facts.standard
+        (s["code"], s["period_end"]): Decimal(s["value"]) for s in mapped(facts.raw)
     }
     expected = EXPECTED["000858-2025"]["statements"]
-    for statement, field, value in (
-        ("balance_sheet", "total_assets", "189984270815.47"),
-        ("income_statement", "netprofit", "9317113184.68"),
-        ("cash_flow", "end_cce", "124114690633.67"),
+    for statement, field, code, value in (
+        ("balance_sheet", "total_assets", "BS.TOTAL_ASSETS", "189984270815.47"),
+        ("income_statement", "netprofit", "IS.NET_PROFIT", "9317113184.68"),
+        ("cash_flow", "end_cce", "CF.ENDING_CASH", "124114690633.67"),
     ):
         assert expected[statement]["values"]["current"][field] == value
-        assert by_code[(FIELD_TO_CODE[field], "2025-12-31")] == Decimal(value)
+        assert by_code[(code, "2025-12-31")] == Decimal(value)
     # 每个标准化的数都能追到原样层那一行，页码一致
-    for s in facts.standard:
+    for s in mapped(facts.raw):
         raw = facts.raw[s["derived_from"][0]]
         assert raw["page"] == s["page"] and raw["period_end"] == s["period_end"]
     assert {r["statement_label"] for r in facts.raw} == {
@@ -307,7 +308,7 @@ def test_scanned_statements_give_no_numbers():
         ),
     )
     # 报表是图片：一个数也不给，照实写原因
-    assert scanned.raw == [] and scanned.standard == []
+    assert scanned.raw == [] and mapped(scanned.raw) == []
     assert scanned.problems
 
 
@@ -362,7 +363,9 @@ async def test_one_shared_job_delivers_to_knowbase_and_settles_every_waiting_ite
     ]
     refs = dict(w.knowbase.calls)["references"]
     assert [s for s, _ in refs] == ["alice", "bob"]
-    raw, standard = dict(w.knowbase.calls)["facts"]
+    raw, problems = dict(w.knowbase.calls)["facts"]
+    assert problems and all("code" not in r and "rule" not in r for r in raw)
+    standard = mapped(raw)
     assert any(s["code"] == "BS.TOTAL_ASSETS" for s in standard) and raw
     _, a_items = await w.demands.get("knowbench", a.id)
     assert [(i.status, i.receipt["readings"]) for i in a_items] == [

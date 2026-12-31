@@ -13,6 +13,7 @@ from uuid import UUID
 import httpx
 import pytest
 from jsonschema import Draft202012Validator
+from statement_support import mapped
 
 from app.application.supply.processing import StatementFacts, _one
 from app.domain.original_evidence import Origin
@@ -139,8 +140,8 @@ async def test_empty_pdf_labels_do_not_reject_valid_facts_or_shift_provenance():
         "empty_label:income_statement:4:1",
         "empty_label:income_statement:4:3",
     ]
-    assert len(facts.raw) == len(facts.standard) == 4
-    for fact in facts.standard:
+    assert len(facts.raw) == len(mapped(facts.raw)) == 4
+    for fact in mapped(facts.raw):
         raw = facts.raw[raw_index(fact)]
         assert (raw["page"], raw["period_end"], raw["value"]) == (
             fact["page"],
@@ -152,7 +153,7 @@ async def test_empty_pdf_labels_do_not_reject_valid_facts_or_shift_provenance():
             raw["label"]
             == {"IS.REVENUE": "营业收入", "IS.COST": "营业成本"}[fact["code"]]
         )
-    check = validator("FactsIn")
+    check = validator("SourceRowsIn")
     received = []
 
     async def receive(request: httpx.Request) -> httpx.Response:
@@ -167,7 +168,7 @@ async def test_empty_pdf_labels_do_not_reject_valid_facts_or_shift_provenance():
         5.0,
         transport=httpx.MockTransport(receive),
     )
-    await client.write_facts("grant", FACTS_VERSION, facts.raw, facts.standard)
+    await client.write_facts("grant", FACTS_VERSION, facts.raw, problems=facts.problems)
     assert len(received) == 1
 
 
@@ -217,11 +218,11 @@ def test_periodic_fixture_payloads_match_actual_provider_contract(name):
 
     source, pages = fixture(name)
     facts = statements_from_pages(pages, key_of(source))
-    validator("FactsIn").validate(
+    validator("SourceRowsIn").validate(
         {
             "processor_version": FACTS_VERSION,
             "raw": facts.raw,
-            "standard": facts.standard,
+            "problems": facts.problems,
         }
     )
 
@@ -250,16 +251,16 @@ def test_numeric_line_uses_uniquely_matched_adjacent_source_label():
     )
     assert facts.problems == []
     assert {r["label"] for r in facts.raw} == {"归属于母公司股东的净利润"}
-    assert {r["code"] for r in facts.standard} == {"IS.NET_PROFIT_PARENT"}
-    assert [r["value"] for r in facts.standard] == ["42", "40"]
-    for standard in facts.standard:
+    assert {r["code"] for r in mapped(facts.raw)} == {"IS.NET_PROFIT_PARENT"}
+    assert [r["value"] for r in mapped(facts.raw)] == ["42", "40"]
+    for standard in mapped(facts.raw):
         raw = facts.raw[raw_index(standard)]
         assert raw["row_no"] == 2 and raw["page"] == 4
-    validator("FactsIn").validate(
+    validator("SourceRowsIn").validate(
         {
             "processor_version": FACTS_VERSION,
             "raw": facts.raw,
-            "standard": facts.standard,
+            "problems": facts.problems,
         }
     )
 
@@ -316,13 +317,13 @@ def test_q1_wrapped_parent_equity_does_not_consume_total_equity(
         "instant",
     )
     assert not facts.problems
-    assert len(facts.standard) == 6
+    assert len(mapped(facts.raw)) == 6
     for code, values, label, row_no in (
         ("BS.EQUITY_PARENT", parent, "归属于母公司所有者权益（或股东权益）合计", 2),
         ("BS.MINORITY_EQUITY", minority, "少数股东权益", 4),
         ("BS.TOTAL_EQUITY", equity, "所有者权益（或股东权益）合计", 6),
     ):
-        found = [r for r in facts.standard if r["code"] == code]
+        found = [r for r in mapped(facts.raw) if r["code"] == code]
         assert [r["value"] for r in found] == list(values)
         assert [r["period_end"] for r in found] == [
             f"{year}-03-31",
@@ -333,11 +334,11 @@ def test_q1_wrapped_parent_equity_does_not_consume_total_equity(
             assert raw["label"] == label
             assert raw["page"] == page and raw["row_no"] == row_no
             assert raw["value"] == r["value"]
-    validator("FactsIn").validate(
+    validator("SourceRowsIn").validate(
         {
             "processor_version": FACTS_VERSION,
             "raw": facts.raw,
-            "standard": facts.standard,
+            "problems": facts.problems,
         }
     )
 

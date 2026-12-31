@@ -59,7 +59,16 @@ def prepare_result(
                     len(facts.problems),
                 )
             return partial(
-                service.write_facts, grant, order.rule, facts.raw, facts.standard
+                service.write_facts,
+                grant,
+                order.rule,
+                facts.raw,
+                problems=facts.problems
+                if len(facts.problems) <= 100
+                else [
+                    *facts.problems[:99],
+                    f"other_diagnostics:{len(facts.problems) - 99}",
+                ],
             )
         title = entry.title if entry else None
         published = entry.disclosed_on if entry else None

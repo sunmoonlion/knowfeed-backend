@@ -14,6 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from statement_support import mapped
 
 from app.application.securities.report_extraction import extract_statements
 from app.application.securities.report_extraction.layout import (
@@ -121,7 +122,7 @@ def test_maotai_q1_original_words_keep_parent_and_total_equity_distinct(year):
     for end in (f"{year}-03-31", f"{year - 1}-12-31"):
         rows = {
             r["code"]: r
-            for r in facts.standard
+            for r in mapped(facts.raw)
             if r["period_end"] == end and r["code"].startswith("BS.")
         }
         for code in ("BS.EQUITY_PARENT", "BS.TOTAL_EQUITY"):
@@ -168,7 +169,7 @@ def test_a_periodic_report_gives_its_periods_and_durations(name):
     same_day = date(end.year - 1, end.month, end.day)
     got = {
         (s["code"], s["period_end"], s["duration"]): Decimal(s["value"])
-        for s in facts.standard
+        for s in mapped(facts.raw)
     }
     for code, (current, prior) in values.items():
         duration = "instant" if code.startswith("BS.") else flow
@@ -181,7 +182,7 @@ def test_a_periodic_report_gives_its_periods_and_durations(name):
         "合并利润表",
         "合并现金流量表",
     }
-    for s in facts.standard:
+    for s in mapped(facts.raw):
         raw = facts.raw[s["derived_from"][0]]
         assert raw["page"] == s["page"] and raw["period_end"] == s["period_end"]
 
@@ -311,7 +312,7 @@ def test_the_supplement_rows_become_facts_with_the_report_s_periods():
     assert all(str(r["label"]).strip() for r in facts.raw)
     got = {
         (s["code"], s["period_end"], s["duration"]): s["value"]
-        for s in facts.standard
+        for s in mapped(facts.raw)
         if s["code"].startswith(("CF.DEPRECIATION", "CF.AMORTIZATION"))
     }
     assert got[("CF.DEPRECIATION_FIXED_ASSETS", "2025-06-30", "half")] == "11355579000"
@@ -380,7 +381,9 @@ def test_table_extraction_keeps_eps_and_requires_nonzero_scale_evidence():
         assert out.raw[0]["unit"] == "元/股"
         assert out.raw[1]["unit"] == unit
         assert [
-            (x["code"], x["value"]) for x in out.standard if x["code"] == "IS.EPS_BASIC"
+            (x["code"], x["value"])
+            for x in mapped(out.raw)
+            if x["code"] == "IS.EPS_BASIC"
         ] == [("IS.EPS_BASIC", "1.25")]
         found = Resolution(
             {"invest_income": ResolvedLine("invest_income", zero, 1, zero.label)},
@@ -391,3 +394,24 @@ def test_table_extraction_keeps_eps_and_requires_nonzero_scale_evidence():
             "no_reference",
             {},
         )
+
+
+@pytest.mark.parametrize(
+    "unit, source, currency",
+    [
+        (None, "missing", "XXX"),
+        ("单位:元 币种:美元", "statement_page", "USD"),
+        ("单位:元 单位:万元", "conflict", "XXX"),
+    ],
+)
+def test_insufficient_evidence_preserves_source_rows(unit, source, currency):
+    from test_report_extraction import report
+
+    key = DescriptionKey("600519.SH", "annual_report", None, date(2025, 12, 31))
+    facts = statements_from_pages(report(unit=unit), key)
+    assert facts.raw
+    assert {r["unit_source"] for r in facts.raw} == {source}
+    assert {r["currency"] for r in facts.raw} == {currency}
+    if source == "conflict":
+        assert all(set(str(r["unit"]).split("、")) == {"元", "万元"} for r in facts.raw)
+    assert not mapped(facts.raw)

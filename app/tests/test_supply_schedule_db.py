@@ -18,6 +18,7 @@ from test_supply_db import KEY, PDF, FakeCatalog, World, refused, upload_order
 
 from app.application.supply.matching import PreMatch
 from app.application.supply.scheduler import ChannelLimiter, ProcessingIntake
+from app.domain.processing_order import FACTS_VERSION
 from app.domain.supply.models import DemandItemIn, DescriptionKey, Entry, SupplyError
 from app.domain.supply.prematch import PrematchRequestV1
 from app.domain.supply.schedule import (
@@ -807,7 +808,7 @@ async def test_upload_table_alone_and_explicit_failure_have_their_own_receipt(db
     w = World(db)
     w.runner.reader = FakeReader({"m": (PDF, "application/pdf")})
     w.runner.pdf_pages = CoverPages()
-    w.knowbase.pending = [upload_order("m", "table", "periodic-statements-4")]
+    w.knowbase.pending = [upload_order("m", "table", FACTS_VERSION)]
     intake = ProcessingIntake(w.knowbase, w.schedule, clock=w.clock)
     assert await intake.pull() == 1
     [job] = await w.dispatch()

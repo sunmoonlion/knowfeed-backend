@@ -343,7 +343,8 @@ class HttpKnowbase:
         grant_id: str,
         processor_version: str,
         raw: list[dict[str, object]],
-        standard: list[dict[str, object]],
+        *,
+        problems: list[str],
     ) -> dict[str, Any]:
         return await self._call(
             "POST",
@@ -351,7 +352,7 @@ class HttpKnowbase:
             json_body={
                 "processor_version": processor_version,
                 "raw": raw,
-                "standard": standard,
+                "problems": problems,
             },
         )
 

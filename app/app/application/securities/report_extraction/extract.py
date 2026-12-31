@@ -17,6 +17,7 @@ from app.application.securities.report_extraction.layout import (
     CJK,
     OTHER,
     STRONG,
+    UnitHeader,
     amount,
     columns,
     declared_unit_in,
@@ -54,7 +55,7 @@ class _Section:
     side_by_side: bool
     above: str | None  # 同一页上标题上方离得最近的单位
     declared: str | None
-    unit: str | None = None  # 标题下面、第一行数字之前写的单位
+    header: UnitHeader = field(default_factory=UnitHeader)
     in_header: bool = True
     lines: list[tuple[int, list[Word]]] = field(default_factory=list)
 
@@ -114,14 +115,15 @@ def extract_statements(
                 # 单位写在表头里。第一行数字之后再出现的「人民币元」是别的意思（每股收益）
                 if any(is_number(w.text) and STRONG.search(w.text) for w in line):
                     current.in_header = False
-                elif current.unit is None:
-                    current.unit = unit_in(raw)
+                else:
+                    current.header.observe(raw)
             current.lines.append((page.page_number, line))
         if len(done) == len(STATEMENTS) and current is None:
             break
     if last_closes and current is not None and not current.in_header:
         done.add(current.statement)
     statements: dict[str, ExtractedStatement] = {}
+    unverified: dict[str, ExtractedStatement] = {}
     failed = {p.statement for p in problems}
     for name in STATEMENTS:
         section = sections.get(name)
@@ -134,21 +136,32 @@ def extract_statements(
         else:
             built = _build(section)
             if isinstance(built, ExtractedStatement):
-                statements[name] = built
+                if built.unit_source in {"missing", "conflict"}:
+                    unverified[name] = built
+                    reason = (
+                        "unit_not_stated"
+                        if built.unit_source == "missing"
+                        else "unit_conflict"
+                    )
+                    problems.append(ExtractionProblem(reason, name, section.start))
+                else:
+                    statements[name] = built
             else:
                 problems.extend(built)
-    return ReportExtraction(statements, tuple(problems), pages_read)
+    return ReportExtraction(statements, tuple(problems), pages_read, unverified)
 
 
 def _build(section: _Section) -> ExtractedStatement | list[ExtractionProblem]:
     name = section.statement
-    unit, source = section.unit, UNIT_ON_STATEMENT
+    unit, source = section.header.unit, UNIT_ON_STATEMENT
     if unit is None:
         unit, source = section.above, UNIT_ABOVE_TITLE
     if unit is None:
         unit, source = section.declared, UNIT_DECLARED_ELSEWHERE
-    if unit is None:
-        return [ExtractionProblem("unit_not_stated", name, section.start)]
+    if section.header.conflict:
+        unit, source = section.header.printed_units, "conflict"
+    elif unit is None:
+        unit, source = "待核", "missing"
     per_page, problems = _columns_by_page(section)
     if problems:
         return problems
@@ -198,7 +211,14 @@ def _build(section: _Section) -> ExtractedStatement | list[ExtractionProblem]:
             )
         )
     return ExtractedStatement(
-        name, section.start, unit, source, section.side_by_side, tuple(rows), per_page
+        name,
+        section.start,
+        unit,
+        source,
+        section.side_by_side,
+        tuple(rows),
+        per_page,
+        section.header.currency,
     )
 
 

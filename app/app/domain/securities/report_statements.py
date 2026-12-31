@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 STATEMENTS = ("balance_sheet", "income_statement", "cash_flow")
@@ -15,6 +15,7 @@ UNIT_FACTORS: dict[str, Decimal] = {
     "千元": Decimal(1000),
     "万元": Decimal(10000),
     "百万元": Decimal(1000000),
+    "亿元": Decimal(100000000),
 }
 
 # 单位是在哪里认到的。只有第一种是报表自己写明的；后两种要用参照数核对量级之后才能用
@@ -70,6 +71,8 @@ class ExtractedStatement:
     rows: tuple[ExtractedRow, ...]
     columns: dict[int, tuple[float, float]]  # 页码 → 本期、上期两列的右边缘
 
+    currency: str = "CNY"
+
     @property
     def factor(self) -> Decimal:
         return UNIT_FACTORS[self.unit]
@@ -90,6 +93,7 @@ class ReportExtraction:
     statements: dict[str, ExtractedStatement]
     problems: tuple[ExtractionProblem, ...]
     pages_read: int
+    unverified: dict[str, ExtractedStatement] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
@@ -104,6 +108,7 @@ class ResolvedLine:
     row: ExtractedRow
     label_lines: int  # 科目名占了几行（折行时大于 1）
     source_label: str  # 实际匹配的相邻原文；不是科目目录里的展示名
+    parts: tuple[tuple[int, int, str], ...] = ()
 
 
 @dataclass(frozen=True)

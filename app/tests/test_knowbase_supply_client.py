@@ -187,12 +187,14 @@ async def test_requests_follow_the_knowbase_endpoints():
     retry = table.model_copy(update=dict(operation=UUID(int=45), handoff=UUID(int=3)))
     replies["/processing/grants"] = grant_for(retry, "g-3")
     assert await kb.processing_grant(retry) == "g-3"
-    await kb.write_facts("g-3", retry.rule, [{"label": "营业收入"}], [])
+    await kb.write_facts(
+        "g-3", retry.rule, [{"label": "营业收入", "unit": "元"}], problems=[]
+    )
     assert seen[7].url.path.endswith("/processing/grants/g-3/facts")
     assert json.loads(seen[7].content) == {
         "processor_version": retry.rule,
-        "raw": [{"label": "营业收入"}],
-        "standard": [],
+        "raw": [{"label": "营业收入", "unit": "元"}],
+        "problems": [],
     }
     await kb.check_confirmation("conf-1", "alice")
     assert seen[8].method == "GET"
