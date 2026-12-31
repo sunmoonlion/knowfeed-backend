@@ -9,8 +9,7 @@ import httpx
 from pydantic import ValidationError
 
 from app.application.dto.supply_delivery import ENDPOINT, SCOPE, Notice, Receipt
-from app.infrastructure.external.knowbase_app import ServiceTokenProvider
-from app.infrastructure.external.knowbase_supply import supply_settings
+from app.infrastructure.external.service_token import ServiceTokenProvider
 from core.config import get_settings
 
 
@@ -75,9 +74,7 @@ async def deliver(
 async def send(data: Notice, verify: Callable[[], Awaitable[bool]]) -> Receipt | None:
     url, values = relation()
     try:
-        token = await ServiceTokenProvider(
-            supply_settings(get_settings(), values)
-        ).get_token()
+        token = await ServiceTokenProvider(get_settings(), values).get_token()
     except Exception:
         raise DeliveryPending("notice_identity") from None
     async with httpx.AsyncClient(

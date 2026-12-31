@@ -6,13 +6,12 @@ import httpx
 
 from app.application.classification_replica import Pending, Replica
 from app.domain.classification_sync import RELATION
-from app.infrastructure.external.knowbase_app import (
-    KnowbaseAppNotConfiguredError,
-    ServiceTokenProvider,
-)
 from app.infrastructure.external.knowbase_supply import (
     knowbase_relation,
-    supply_settings,
+)
+from app.infrastructure.external.service_token import (
+    ServiceNotConfigured,
+    ServiceTokenProvider,
 )
 from core.config import get_settings
 
@@ -22,7 +21,7 @@ def classification_client() -> Replica | None:
     binding = knowbase_relation(RELATION, "knowbase:" + RELATION)
     if not binding:
         return None
-    tokens = ServiceTokenProvider(supply_settings(get_settings(), binding))
+    tokens = ServiceTokenProvider(get_settings(), binding)
 
     async def exchange(method: str, path: str, body: dict | None) -> object:
         url = binding["internal_url"].rstrip("/") + path
@@ -34,7 +33,7 @@ def classification_client() -> Replica | None:
                 )
                 result.raise_for_status()
                 return result.json()
-        except (KnowbaseAppNotConfiguredError, httpx.HTTPError) as exc:
+        except (ServiceNotConfigured, httpx.HTTPError) as exc:
             raise Pending("classification unavailable") from exc
 
     return Replica(exchange)

@@ -26,9 +26,6 @@ from app.interfaces.schemas.info import (
     CollectorRead,
     CrawlJobCreate,
     CrawlJobRead,
-    DistributionCreate,
-    DistributionRead,
-    DistributionStatusUpdate,
     DocumentEntityLinksRequest,
     DocumentRead,
     DocumentRelationRequest,
@@ -345,83 +342,6 @@ async def list_document_version_artifacts(
         raise HTTPException(status_code=404, detail="document not found")
     return await info_crawl_service.list_artifacts(
         session, document_id=document_id, document_version_id=version_id
-    )
-
-
-@router.post(
-    "/admin/distributions/knowledge",
-    response_model=DistributionRead,
-    status_code=status.HTTP_410_GONE,
-)
-async def create_knowledge_distribution(
-    payload: DistributionCreate, session: AsyncSession = Depends(get_db_session)
-):
-    # SDD 0045 第六节退旧线（F3）：运营建作业直接分发进 knowbase 的旧线已退役，统一经供给管道处理
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail="legacy distribution pipeline is retired; use supply pipeline instead",
-    )
-
-
-@router.get("/admin/distributions", response_model=list[DistributionRead])
-async def list_distributions(
-    document_version_id: uuid.UUID | None = Query(default=None),
-    target_app: str | None = Query(default=None),
-    distribution_status: str | None = Query(default=None, alias="status"),
-    limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    session: AsyncSession = Depends(get_db_session),
-):
-    return await info_crawl_service.list_distributions(
-        session,
-        document_version_id=document_version_id,
-        target_app=target_app,
-        status=distribution_status,
-        limit=limit,
-        offset=offset,
-    )
-
-
-@router.get("/admin/distributions/{distribution_id}", response_model=DistributionRead)
-async def get_distribution(
-    distribution_id: uuid.UUID, session: AsyncSession = Depends(get_db_session)
-):
-    record = await info_crawl_service.get_distribution(session, distribution_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="distribution not found")
-    return record
-
-
-@router.post(
-    "/admin/distributions/{distribution_id}/status", response_model=DistributionRead
-)
-async def update_distribution_status(
-    distribution_id: uuid.UUID,
-    payload: DistributionStatusUpdate,
-    session: AsyncSession = Depends(get_db_session),
-):
-    try:
-        return await info_crawl_service.update_distribution_status(
-            session,
-            distribution_id=distribution_id,
-            status=payload.status,
-            last_error=payload.last_error,
-            metadata=payload.metadata,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post(
-    "/admin/distributions/{distribution_id}/retry", status_code=status.HTTP_410_GONE
-)
-@router.post(
-    "/admin/distributions/{distribution_id}/dispatch", status_code=status.HTTP_410_GONE
-)
-async def retired_distribution_action(distribution_id: uuid.UUID):
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail="legacy distribution pipeline is retired; use supply pipeline instead",
     )
 
 

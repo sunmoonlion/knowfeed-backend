@@ -3,9 +3,9 @@
 import json
 
 import pytest
-from test_durable_delivery_db import db as db  # noqa: F401
+from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
-from test_supply_db import World
+from test_supply_db import World, ready_kinds
 from test_supply_schedule_db import job_of
 
 from app.application.supply.provider_query import ProviderCatalog
@@ -58,6 +58,7 @@ async def setup(db, error=None):
         "UPDATE supply_channel SET plugin='wind-mcp', zone='collected', license='self', doc_types='[\"other_text\"]', readings='[\"original\",\"text\"]', config='{\"owner_subject\":\"alice\"}' WHERE id='cninfo'",
     )
     channel = await w.repo.get_channel("cninfo")
+    assert channel is not None
     provider = Provider(error)
     w.catalogs["wind-mcp"] = ProviderCatalog(provider, channel, w.repo)
     return w, provider
@@ -72,7 +73,10 @@ async def test_confirmed_query_delivers_original_response_and_text_without_fake_
     assert await w.runner.run(job) == "done"
     _, got = await w.demands.get("knowbench", demand.id)
     assert got[0].status == "ready"
-    assert got[0].receipt["readings"] == ["original", "text"]
+    assert ready_kinds(got[0]) == ["original", "text"]
+    [order] = w.knowbase.orders
+    assert (order.kind, order.owner, order.version_no) == ("text", "alice", 1)
+    assert order.operation and order.rule and order.handoff
     [delivery] = w.knowbase.delivered
     assert delivery["license"] == "self" and delivery["name"].endswith(".txt")
     envelope = json.loads(delivery["content"])
@@ -81,7 +85,10 @@ async def test_confirmed_query_delivers_original_response_and_text_without_fake_
     assert len(provider.calls) == 1
     assert await w.runner.run(job) == "skipped"
     assert len(provider.calls) == 1
-    assert not any(call[0] in ("pages", "facts") for call in w.knowbase.calls)
+    assert len(w.knowbase.orders) == 1
+    assert [
+        kind for kind, _ in w.knowbase.calls if kind in ("text", "pages", "facts")
+    ] == ["text"]
 
 
 async def test_changed_query_cannot_reuse_confirmation_or_merge_job(db):
@@ -124,7 +131,8 @@ async def test_quota_exhaustion_persists_pause_and_never_retries_or_delivers(db)
     assert await w.runner.run(job) == "failed"
     _, got = await w.demands.get("knowbench", demand.id)
     assert got[0].reason == "provider_quota_exhausted"
-    assert (await w.repo.get_channel("cninfo")).status == "paused"
+    paused = await w.repo.get_channel("cninfo")
+    assert paused and paused.status == "paused"
     assert await w.runner.run(job) == "skipped"
     w.confirm("conf-2", "alice", key("next"))
     _, second, _ = await w.submit(
@@ -137,7 +145,9 @@ async def test_quota_exhaustion_persists_pause_and_never_retries_or_delivers(db)
     assert len(provider.calls) == 1 and not w.knowbase.delivered
 
 
-async def test_owner_joining_during_catalog_lookup_cannot_receive_private_response(db):
+async def test_owner_joining_during_catalog_lookup_cannot_receive_private_response(
+    db, monkeypatch
+):
     w, provider = await setup(db)
     wanted = key()
     w.confirm("conf-1", "alice", wanted)
@@ -158,7 +168,7 @@ async def test_owner_joining_during_catalog_lookup_cannot_receive_private_respon
         joined.append(demand.id)
         return await original_list(query)
 
-    adapter.list = list_and_join
+    monkeypatch.setattr(adapter, "list", list_and_join)
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     _, forbidden = await w.demands.get("knowbench", joined[0])
     assert forbidden[0].reason == "provider_owner_forbidden"
@@ -187,10 +197,12 @@ async def test_wind_registration_trial_approval_and_updates_preserve_private_sco
         config={"owner_subject": "alice"},
     )
     channel = await desk.catalog.register("wind", registration, actor="operator")
+    query = key().source_query
+    assert query
     wanted = DescriptionKey(
         None,
         "other_text",
-        source_query=key().source_query.replace('"cninfo"', '"wind"'),
+        source_query=query.replace('"cninfo"', '"wind"'),
     )
     provider = Provider()
     normal = ProviderCatalog(provider, channel, w.repo)
@@ -218,7 +230,8 @@ async def test_wind_registration_trial_approval_and_updates_preserve_private_sco
                 reason="synthetic",
             )
         assert exc.value.code == "provider_scope_invalid"
-    assert (await w.repo.get_channel("wind")).daily_cap == 0
+    stored = await w.repo.get_channel("wind")
+    assert stored and stored.daily_cap == 0
 
 
 async def test_capability_discovery_is_owner_scoped_and_never_fetches_data(db):
@@ -317,6 +330,7 @@ async def test_shared_wind_discovery_and_confirmed_private_delivery(db):
         "UPDATE supply_channel SET config=config || '{\"audience\":\"all_users\"}'::jsonb WHERE id='cninfo'",
     )
     channel = await w.repo.get_channel("cninfo")
+    assert channel is not None
     w.catalogs["wind-mcp"] = ProviderCatalog(provider, channel, w.repo)
     discovery = SourceDiscovery(
         w.repo, lambda c: w.catalogs.get(c.plugin), ["financial_docs"]
@@ -363,6 +377,7 @@ async def test_shared_wind_revocation_before_delivery_rechecks_owner(db):
         "UPDATE supply_channel SET config=config || '{\"audience\":\"all_users\"}'::jsonb WHERE id='cninfo'",
     )
     channel = await w.repo.get_channel("cninfo")
+    assert channel is not None
     adapter = ProviderCatalog(provider, channel, w.repo)
     w.catalogs["wind-mcp"] = adapter
     w.confirm("conf-b", "bob", key())
@@ -395,13 +410,15 @@ async def test_shared_account_quota_pause_applies_to_every_user(db):
         "UPDATE supply_channel SET config=config || '{\"audience\":\"all_users\"}'::jsonb WHERE id='cninfo'",
     )
     channel = await w.repo.get_channel("cninfo")
+    assert channel is not None
     w.catalogs["wind-mcp"] = ProviderCatalog(provider, channel, w.repo)
     w.confirm("conf-b", "bob", key())
     _, items, _ = await w.submit(
         owner="bob", confirmation="conf-b", key=key(), readings=("original",)
     )
     assert await w.runner.run(await job_of(db, items[0].id)) == "failed"
-    assert (await w.repo.get_channel("cninfo")).status == "paused"
+    paused = await w.repo.get_channel("cninfo")
+    assert paused and paused.status == "paused"
     w.confirm("conf-a", "alice", key("another"))
     _, items, _ = await w.submit(
         owner="alice",

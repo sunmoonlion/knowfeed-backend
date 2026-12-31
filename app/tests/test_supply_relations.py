@@ -5,8 +5,8 @@ from __future__ import annotations
 from app.infrastructure.external.knowbase_supply import (
     SUPPLY_PATH,
     supply_relation,
-    supply_settings,
 )
+from app.infrastructure.external.service_token import ServiceTokenProvider
 from app.infrastructure.security.relation_auth import relation_bindings
 from core.config import Settings
 
@@ -57,12 +57,25 @@ SUPPLY = {
 }
 
 
-def test_the_supply_relation_uses_its_own_identity() -> None:
+async def test_the_supply_relation_uses_its_own_identity(monkeypatch) -> None:
     relation = supply_relation(SUPPLY)
     assert relation is not None
-    settings = supply_settings(Settings(), relation)
-    assert settings.knowbase_app_service_client_id == "feed-supply"
-    assert settings.knowbase_app_service_scope == "knowbase:user-data-supply"
+    provider = ServiceTokenProvider(Settings(), relation)
+    calls = []
+
+    async def exchange(**data):
+        calls.append(data)
+        return dict(access_token="granted", expires_in=180)
+
+    monkeypatch.setattr(provider._oidc, "exchange_client_credentials", exchange)
+    assert await provider.get_token() == await provider.get_token() == "granted"
+    assert calls == [
+        dict(
+            client_id="feed-supply",
+            client_secret="s",
+            scope="knowbase:user-data-supply",
+        )
+    ]
     assert SUPPLY_PATH == "/api/internal/v2/user-data"
     # 缺一项、scope 不对、不是 https：都算没开
     for broken in (

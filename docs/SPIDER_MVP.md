@@ -171,45 +171,7 @@ curl -X POST http://localhost:8000/api/documents/{document_id}/versions/{version
   -d '{"extraction_status":"reviewed","reviewer":"alice","reason":"正文抽取可用"}'
 ```
 
-创建待分发到 `knowbase-app` 的记录：
-
-```bash
-curl -X POST http://localhost:8000/api/admin/distributions/knowledge \
-  -H 'Content-Type: application/json' \
-  -d '{"document_version_id":"00000000-0000-0000-0000-000000000000","target_dataset":"default","dispatch":false}'
-```
-
-查询、对账和重试分发记录：
-
-```bash
-curl 'http://localhost:8000/api/admin/distributions?status=failed'
-
-curl -X POST http://localhost:8000/api/admin/distributions/{distribution_id}/status \
-  -H 'Content-Type: application/json' \
-  -d '{"status":"failed","last_error":"knowbase-app timeout","metadata":{"remote_id":"abc"}}'
-
-curl -X POST http://localhost:8000/api/admin/distributions/{distribution_id}/retry
-```
-
-配置 `knowbase-app` ingestion API 后，可手动触发投递：
-
-```text
-KNOWBASE_APP_INGEST_URL=http://knowbase-admin-backend:8000/api/knowledge/ingestions
-KNOWBASE_APP_API_KEY=optional-shared-secret
-KNOWBASE_APP_TIMEOUT_SECONDS=20
-```
-
-```bash
-curl -X POST http://localhost:8000/api/admin/distributions/{distribution_id}/dispatch
-```
-
-也可在创建记录时设置 `"dispatch": true`，与记录同事务写入持久命令，之后由
-Scheduler/Worker 投递执行。未配置 `KNOWBASE_APP_INGEST_URL` 时记录保持
-`pending`，并在 `last_error` / `payload.status_history` 里标记跳过原因。
-
-分发请求遵循 Knowledge Provider 的 Artifact Contract v1：仅发送带 S3 对象版本、
-SHA-256、大小和 media type 的不可变 `s3://` 引用。Knowledge 使用自己的只读身份
-解析并校验对象；不得发送 `info-artifact:`、inline 正文或 signed URL。
+公开披露和采集来件通过供给管道交接原件。需加工时按交接号查明具体版本、读法和规则，领取后用原操作号交回。KnowBase 核准正文后分别维护网页搜索和证据索引。KnowFeed 的采集搜索只覆盖自己的采集记录。
 
 ## 5. Celery
 
@@ -219,8 +181,7 @@ SHA-256、大小和 media type 的不可变 `s3://` 引用。Knowledge 使用自
 递增执行代次；成功作业不会重新抓取。
 
 配置 `CELERY_BROKER_URL` 并同时运行 Worker 和 Scheduler。公共 Beat 每 5 秒发布与
-对账，broker 消息仅携带持久消息 UUID。旧 `crawl_url`、`index_document_version`、
-`dispatch_distribution` Celery 入口拒绝绕过公共消费者。运维、迁移与回滚见
+对账，broker 消息仅携带持久消息 UUID。投递、迁移与回退见
 [可靠投递](durable-delivery-luna.md)。
 
 历史版本曾验证平台 RabbitMQ 默认队列路由：`knowfeed.admin.default` 使用同名 direct exchange
@@ -247,7 +208,7 @@ SHA-256、大小和 media type 的不可变 `s3://` 引用。Knowledge 使用自
 - 搜索 adapter 已支持平台注入的 `ELASTICSEARCH_USERNAME`、`ELASTICSEARCH_PASSWORD`、`ELASTICSEARCH_CA_CERT_PATH` 和 `ELASTICSEARCH_ALIASES`，会优先写入 `information.write` alias。
 - 已通过平台 Elasticsearch Secret/CA 和 `development-info-app-information-write` alias 验证真实写入权限；验证文档写入后已删除。
 - 历史版本通过过平台 RabbitMQ 的旧后台任务链；当前公共可靠投递需独立运行证据。
-- 已实现 `knowbase-app` 分发记录、payload 生成、状态对账、失败重试和可配置 ingestion API 投递。
+- 原件交接和读法加工按供给契约办理。凭原交接号、原操作号查回结果。
 - 已实现文档和抽取版本审核状态调整，审核记录保存在 `metadata_json.review_history`。
 - 已在本机 kind PostgreSQL / Redis 和本地对象存储配置下执行 migration，并通过本机 HTTP 页面验证同步 crawl job 成功路径。
 - 已实现 Scrapy 和 Playwright 外部结果导入 adapter；真实 Scrapy/Playwright 执行仍由后续专用 crawler worker 承担。

@@ -78,6 +78,7 @@ def test_one_linear_canonical_migration_chain() -> None:
         "20261231_0033_handoff_readings.py",
         "20261231_0034_supply_return.py",
         "20261231_0035_processing_cases.py",
+        "20270101_0036_retire_distribution.py",
     ]
     previous = None
     for path in revisions:
@@ -90,23 +91,16 @@ def test_one_linear_canonical_migration_chain() -> None:
         previous = path.name[:13]
 
 
-def test_legacy_delivery_is_archived_and_shared_outbox_is_authoritative() -> None:
+def test_only_shared_outbox_is_registered() -> None:
     from app.infrastructure.models import Base
 
-    assert {
-        "delivery_outbox_message_legacy",
-        "outbox_message",
-        "inbox_message",
-    } <= set(Base.metadata.tables)
-
-    delivery = Base.metadata.tables["delivery_outbox_message_legacy"]
+    assert not {"distribution_record", "delivery_outbox_message_legacy"} & set(
+        Base.metadata.tables
+    )
+    assert {"inbox_message", "outbox_message"} <= set(Base.metadata.tables)
     shared = Base.metadata.tables["outbox_message"]
-    assert "aggregate_id" in delivery.c
-    assert "idempotency_key" in delivery.c
     assert "aggregate_key" in shared.c
     assert "deduplication_key" in shared.c
-    assert delivery.c.id.default is not None
-    assert delivery.c.id.server_default is not None
 
 
 def test_runtime_image_context_excludes_credentials_and_tests() -> None:

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
+from runpy import run_path
 from uuid import uuid4
 
 import pytest
@@ -13,11 +13,12 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
-from test_info_delivery_db import historical_distribution, upload
+from test_info_delivery_db import distribution_schema, historical_distribution, upload
 
-from app.cli.distribution_preflight import audit_database
 from app.infrastructure.messaging.durable_tasks import enqueue_task
-from app.infrastructure.models.info import DistributionRecord
+from app.infrastructure.repositories.distribution_identity_v1 import (
+    audit_distribution_identity_v1,
+)
 
 MIGRATION = (
     Path(__file__).resolve().parents[1]
@@ -27,20 +28,26 @@ COUNT_COMMANDS = "SELECT count(*) FROM outbox_message WHERE topic='knowfeed.dist
 
 
 async def migrate(db, action):
-    spec = importlib.util.spec_from_file_location("distribution_migration", MIGRATION)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = run_path(str(MIGRATION))
     async with db() as s, s.begin():
         connection = await s.connection()
 
         def apply(c):
             with Operations.context(MigrationContext.configure(c)):
-                getattr(module, action)()
+                module[action]()
 
         await connection.run_sync(apply)
 
 
+async def audit_database(db):
+    async with db() as s, s.begin():
+        await s.execute(text("SET TRANSACTION READ ONLY"))
+        connection = await s.connection()
+        return await connection.run_sync(audit_distribution_identity_v1)
+
+
 async def seed(db, monkeypatch, dispatch=False):
+    await distribution_schema(db, "downgrade")
     async with db() as s:
         version = await upload(s, monkeypatch)
         record = await historical_distribution(s, version)
@@ -137,7 +144,7 @@ async def test_preflight_and_migration_reject_legacy_duplicates_without_changes(
     await clone(db, original.id, dataset, protocol=False)
     before = await snapshot(db)
     report = await audit_database(db)
-    assert report["read_only"] and not report["ready"]
+    assert not report["ready"]
     assert report["conflicting_groups"] == 1 and report["conflicting_records"] == 2
     assert "payload" not in str(report) and "default" not in str(report)
     with pytest.raises(RuntimeError, match="distribution_identity_preflight_failed"):
@@ -169,8 +176,12 @@ async def test_nonempty_migration_roundtrip_preserves_legacy_rows_and_intents(
     assert (await audit_database(db))["ready"]
     await migrate(db, "upgrade")
     assert await snapshot(db) == before
-    async with db() as s:
-        assert await s.get(DistributionRecord, original.id) is not None
+    assert (
+        await sql(
+            db, "SELECT count(*) FROM distribution_record WHERE id=:id", id=original.id
+        )
+        == 1
+    )
     assert await snapshot(db) == before
     assert await sql(db, COUNT_COMMANDS) == 1
     await migrate(db, "downgrade")
@@ -204,11 +215,9 @@ async def test_preflight_samples_are_bounded_but_counts_are_complete(db, monkeyp
 
 
 def test_offline_migration_is_rejected():
-    spec = importlib.util.spec_from_file_location("distribution_migration", MIGRATION)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = run_path(str(MIGRATION))
     with Operations.context(
         MigrationContext.configure(url="postgresql://", opts={"as_sql": True})
     ):
         with pytest.raises(RuntimeError, match="online data audit"):
-            module.upgrade()
+            module["upgrade"]()

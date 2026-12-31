@@ -25,7 +25,6 @@ from app.infrastructure.external.crawl_http import fetch_crawl_url
 from app.infrastructure.messaging.durable_delivery import DeliveryLeaseLost
 from app.infrastructure.models.info import (
     CrawlJob,
-    DistributionRecord,
     ExtractedContent,
     InfoCollector,
     InfoDocument,
@@ -949,118 +948,6 @@ async def list_artifacts(
         query = query.where(RawArtifact.document_version_id == document_version_id)
     result = await session.execute(query.order_by(RawArtifact.created_at.asc()))
     return list(result.scalars())
-
-
-async def list_distributions(
-    session: AsyncSession,
-    *,
-    document_version_id: uuid.UUID | None,
-    target_app: str | None,
-    status: str | None,
-    limit: int,
-    offset: int,
-) -> list[DistributionRecord]:
-    query = select(DistributionRecord)
-    if document_version_id:
-        query = query.where(
-            DistributionRecord.document_version_id == document_version_id
-        )
-    if target_app:
-        query = query.where(DistributionRecord.target_app == target_app)
-    if status:
-        query = query.where(DistributionRecord.status == status)
-    result = await session.execute(
-        query.order_by(DistributionRecord.updated_at.desc()).limit(limit).offset(offset)
-    )
-    return list(result.scalars())
-
-
-async def get_distribution(
-    session: AsyncSession, distribution_id: uuid.UUID
-) -> DistributionRecord | None:
-    return await session.get(DistributionRecord, distribution_id)
-
-
-def _distribution_status_payload(
-    *,
-    existing: dict | None,
-    status: str,
-    last_error: str | None,
-    metadata: dict | None,
-) -> dict:
-    payload = dict(existing or {})
-    history = list(payload.get("status_history") or [])
-    history.append(
-        {
-            "status": status,
-            "last_error": last_error,
-            "metadata": metadata or {},
-            "updated_at": _now().isoformat(),
-        }
-    )
-    payload["status_history"] = history
-    payload["last_status_update"] = history[-1]
-    _append_distribution_audit(
-        payload,
-        action="distribution_status",
-        details={"status": status, "last_error": last_error},
-    )
-    return payload
-
-
-def _append_distribution_audit(
-    payload: dict,
-    *,
-    action: str,
-    details: dict,
-) -> None:
-    context = get_context()
-    if context is None:
-        return
-    entry = {
-        "action": action,
-        "actor": context.actor_id,
-        "reason": context.reason,
-        "payload": details,
-        "created_at": _now().isoformat(),
-        "correlation_id": context.correlation_id,
-    }
-    if context.operation_id:
-        entry["operation_id"] = context.operation_id
-    audit_log = list(payload.get("audit_log") or [])
-    audit_log.append(entry)
-    payload["audit_log"] = audit_log
-    payload["last_audit"] = entry
-
-
-async def update_distribution_status(
-    session: AsyncSession,
-    *,
-    distribution_id: uuid.UUID,
-    status: str,
-    last_error: str | None,
-    metadata: dict | None = None,
-) -> DistributionRecord:
-    record = (
-        await session.execute(
-            select(DistributionRecord)
-            .where(DistributionRecord.id == distribution_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if record is None:
-        raise ValueError(f"distribution not found: {distribution_id}")
-    record.status = status
-    record.last_error = last_error
-    record.payload = _distribution_status_payload(
-        existing=record.payload,
-        status=status,
-        last_error=last_error,
-        metadata=metadata,
-    )
-    await session.commit()
-    await session.refresh(record)
-    return record
 
 
 async def index_document_version(

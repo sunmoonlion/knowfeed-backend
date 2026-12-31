@@ -196,34 +196,6 @@ class DocumentVersionReviewRequest(BaseModel):
     expected_updated_at: datetime | None = None
 
 
-class DistributionCreate(BaseModel):
-    document_version_id: uuid.UUID
-    target_dataset: str | None = None
-    dispatch: bool = False
-
-
-class DistributionStatusUpdate(BaseModel):
-    status: str = Field(min_length=1, max_length=30)
-    last_error: str | None = None
-    metadata: dict = Field(default_factory=dict)
-
-
-class DistributionRead(BaseModel):
-    id: uuid.UUID
-    document_id: uuid.UUID
-    document_version_id: uuid.UUID
-    target_app: str
-    target_dataset: str | None
-    content_hash: str
-    status: str
-    payload: dict
-    last_error: str | None
-    created_at: datetime
-    updated_at: datetime
-
-    model_config = ConfigDict(from_attributes=True)
-
-
 class SearchIndexRebuildRead(BaseModel):
     next_cursor: uuid.UUID | None = None
     enabled: bool

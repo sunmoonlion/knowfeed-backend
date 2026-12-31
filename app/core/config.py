@@ -229,34 +229,6 @@ class Settings(BaseSettings):
         default=None, validation_alias="ELASTICSEARCH_ALIASES"
     )
 
-    # Knowfeed -> Knowbase workload identity and ingestion relation.
-    knowbase_app_ingest_url: str | None = Field(
-        default=None, validation_alias="KNOWBASE_APP_INGEST_URL"
-    )
-    knowbase_app_service_application: str = Field(
-        default="sunmoonai-knowfeed-knowbase-ingest",
-        validation_alias="KNOWBASE_APP_SERVICE_APPLICATION",
-    )
-    knowbase_app_service_discovery_url: str | None = Field(
-        default=None,
-        validation_alias="KNOWBASE_APP_SERVICE_DISCOVERY_URL",
-    )
-    knowbase_app_service_backchannel_endpoint: str | None = Field(
-        default=None,
-        validation_alias="KNOWBASE_APP_SERVICE_BACKCHANNEL_ENDPOINT",
-    )
-    knowbase_app_service_client_id: str | None = Field(
-        default=None, validation_alias="KNOWBASE_APP_SERVICE_CLIENT_ID"
-    )
-    knowbase_app_service_client_secret: str | None = Field(
-        default=None, validation_alias="KNOWBASE_APP_SERVICE_CLIENT_SECRET"
-    )
-    knowbase_app_service_scope: str = Field(
-        default="knowbase:ingest", validation_alias="KNOWBASE_APP_SERVICE_SCOPE"
-    )
-    knowbase_app_timeout_seconds: float = Field(
-        default=20.0, validation_alias="KNOWBASE_APP_TIMEOUT_SECONDS"
-    )
     # 供给（SDD 0045）：调 knowbase 资料库接口（关系 user-data-supply）的超时；身份与地址见
     # infrastructure/external/knowbase_supply.py 的 supply_relation
     knowbase_supply_timeout_seconds: float = Field(
@@ -735,14 +707,6 @@ class Settings(BaseSettings):
     def search_enabled(self) -> bool:
         return self.search_backend.lower() in {"elasticsearch", "opensearch"} and bool(
             self.elasticsearch_url
-        )
-
-    @property
-    def knowbase_app_ingest_enabled(self) -> bool:
-        return bool(
-            self.knowbase_app_ingest_url
-            and self.knowbase_app_service_client_id
-            and self.knowbase_app_service_client_secret
         )
 
     @property

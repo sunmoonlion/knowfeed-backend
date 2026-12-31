@@ -18,8 +18,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.domain.supply.status_event import RECEIVER_PATH
-from app.infrastructure.external.knowbase_app import ServiceTokenProvider
-from app.infrastructure.external.knowbase_supply import supply_settings
+from app.infrastructure.external.service_token import ServiceTokenProvider
 from core.config import get_settings
 
 APPS = ("knowbench", "knowlab")
@@ -69,9 +68,7 @@ class HttpStatusSender:
         if relation is None:
             raise StatusNotDelivered(f"{app} supply-status relation is not configured")
         if app not in self._tokens:
-            self._tokens[app] = ServiceTokenProvider(
-                supply_settings(get_settings(), relation)
-            )
+            self._tokens[app] = ServiceTokenProvider(get_settings(), relation)
         token = await self._tokens[app].get_token()
         async with httpx.AsyncClient(
             timeout=self.timeout_seconds, transport=self.transport

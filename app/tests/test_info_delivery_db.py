@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 from dataclasses import replace
 from pathlib import Path
+from runpy import run_path
 
 import pytest
 from test_durable_delivery_db import db as db
@@ -109,59 +110,145 @@ async def test_index_intent_failure_does_not_leave_a_committed_version(db, monke
     assert await sql(db, "SELECT count(*) FROM crawl_job") == 0
 
 
-async def historical_distribution(session, version):
-    from app.infrastructure.models.info import DistributionRecord
+async def test_artifact_commands_cannot_change_state_or_dispatch(db):
+    import uuid
 
-    record = DistributionRecord(
-        document_id=version.document_id,
-        document_version_id=version.id,
-        target_app="knowbase-app",
-        target_dataset="default",
-        content_hash=version.content_hash,
-        status="pending",
-        payload={},
+    import httpx
+    from fastapi import FastAPI
+
+    from app.infrastructure.messaging.delivery_handlers import get_delivery_handlers
+    from app.interfaces.endpoints.info_routes import get_db_session, router
+    from app.worker import celery_app
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+
+    async def session():
+        async with db() as s:
+            yield s
+
+    app.dependency_overrides[get_db_session] = session
+    target = f"/api/admin/distributions/{uuid.uuid4()}"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://knowfeed"
+    ) as client:
+        replies = [
+            (await client.post(path, json=payload)).status_code
+            for path, payload in (
+                (
+                    "/api/admin/distributions/knowledge",
+                    {"document_version_id": str(uuid.uuid4()), "dispatch": True},
+                ),
+                (target + "/status", {"status": "succeeded"}),
+                (target + "/dispatch", {}),
+                (target + "/retry", {}),
+            )
+        ]
+        assert (replies, await sql(db, "SELECT count(*) FROM outbox_message")) == (
+            [404] * 4,
+            0,
+        )
+        assert not any(
+            p.startswith("/api/admin/distributions") for p in app.openapi()["paths"]
+        )
+    assert "app.tasks.dispatch_distribution" not in celery_app.tasks
+    assert not any("distribution" in topic for topic in get_delivery_handlers())
+    assert await sql(db, "SELECT to_regclass('distribution_record')") is None
+    assert await sql(db, "SELECT to_regclass('delivery_outbox_message_legacy')") is None
+
+
+async def distribution_schema(db, action):
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    module = run_path(
+        str(ROOT / "alembic/versions/20270101_0036_retire_distribution.py")
     )
-    session.add(record)
+
+    def apply(connection):
+        with Operations.context(MigrationContext.configure(connection)):
+            module[action]()
+
+    async with db() as s, s.begin():
+        connection = await s.connection()
+        await connection.run_sync(apply)
+
+
+async def historical_distribution(session, version):
+    from sqlalchemy import text
+
+    record = (
+        await session.execute(
+            text("""
+        INSERT INTO distribution_record(
+            id,document_id,document_version_id,target_app,target_dataset,content_hash,
+            status,payload,write_protocol_version
+        ) VALUES(gen_random_uuid(),:doc,:version,'knowbase-app','default',:digest,
+                 'pending','{}',1)
+        RETURNING id
+    """),
+            dict(
+                doc=version.document_id, version=version.id, digest=version.content_hash
+            ),
+        )
+    ).one()
     await session.commit()
     return record
 
 
-@pytest.mark.parametrize("prefix", ["info", "knowfeed"])
-async def test_pending_distribution_is_retired_without_redelivery(
-    db, monkeypatch, prefix
-):
-    from fastapi import HTTPException
+@pytest.mark.parametrize("prefix", [None, "info", "knowfeed"])
+async def test_cannot_discard_or_replay_distribution_evidence(db, monkeypatch, prefix):
+    import uuid
+
+    from sqlalchemy.exc import DBAPIError
 
     from app.infrastructure.messaging.delivery_handlers import get_delivery_handlers
     from app.infrastructure.messaging.durable_tasks import DurableTasks, enqueue_task
-    from app.interfaces.endpoints.info_routes import retired_distribution_action
 
-    async with db() as s:
-        record = await historical_distribution(s, await upload(s, monkeypatch))
-        topic = f"{prefix}.distribution.dispatch.v1"
-        await enqueue_task(
-            s,
-            topic=topic,
-            key=str(record.id),
-            payload={"distribution_id": str(record.id)},
-            deduplication_key=str(record.id),
+    await distribution_schema(db, "downgrade")
+    if prefix:
+        original = uuid.uuid4()
+        async with db() as s, s.begin():
+            message = await enqueue_task(
+                s,
+                topic=f"{prefix}.distribution.dispatch.v1",
+                key=str(original),
+                payload={"distribution_id": str(original)},
+                deduplication_key=str(original),
+            )
+    else:
+        async with db() as s:
+            record = await historical_distribution(s, await upload(s, monkeypatch))
+    with pytest.raises(
+        DBAPIError, match="distribution evidence requires reconciliation"
+    ):
+        await distribution_schema(db, "upgrade")
+    if prefix:
+        runtime = DurableTasks(db, handlers=get_delivery_handlers())
+        assert await runtime.claim_delivery() is None
+        assert not await runtime.consume(message)
+        assert (
+            await sql(
+                db,
+                "SELECT count(*) FROM inbox_message WHERE message_id=:id",
+                id=message,
+            )
+            == 0
         )
-        await s.commit()
-    message_id = await sql(
-        db, "SELECT id FROM outbox_message WHERE topic=:topic", topic=topic
-    )
-    runtime = DurableTasks(db, handlers=get_delivery_handlers())
-    assert await runtime.consume(message_id)
-    assert not await runtime.consume(message_id)
-    assert (
-        await sql(
-            db, "SELECT status FROM distribution_record WHERE id=:id", id=record.id
+        assert (
+            await sql(
+                db, "SELECT count(*) FROM outbox_message WHERE id=:id", id=message
+            )
+            == 1
         )
-        == "cancelled"
-    )
-    with pytest.raises(HTTPException) as denied:
-        await retired_distribution_action(record.id)
-    assert denied.value.status_code == 410
+    else:
+        assert (
+            await sql(
+                db, "SELECT status FROM distribution_record WHERE id=:id", id=record.id
+            )
+            == "pending"
+        )
 
 
 async def test_duplicate_crawl_after_terminal_commit_does_not_fetch_again(
@@ -179,6 +266,7 @@ async def test_duplicate_crawl_after_terminal_commit_does_not_fetch_again(
     message_id = await sql(
         db, "SELECT id FROM outbox_message WHERE topic='knowfeed.crawl.v1'"
     )
+    assert message_id is not None
 
     async def no_network(*args, **kwargs):
         raise AssertionError("terminal crawl must not fetch again")
@@ -207,6 +295,7 @@ async def test_interrupted_crawl_does_not_commit_a_terminal_result(
     message_id = await sql(
         db, "SELECT id FROM outbox_message WHERE topic='knowfeed.crawl.v1'"
     )
+    assert message_id is not None
     error = DeliveryLeaseLost if failure == "lease_lost" else asyncio.CancelledError
 
     async def interrupted_fetch(*args, **kwargs):
@@ -249,6 +338,7 @@ async def test_forbidden_crawl_records_failure_without_network_or_artifact(
     message_id = await sql(
         db, "SELECT id FROM outbox_message WHERE topic='knowfeed.crawl.v1'"
     )
+    assert message_id is not None
     assert await DurableTasks(db, handlers=get_delivery_handlers()).consume(message_id)
     assert (
         await sql(db, "SELECT status FROM crawl_job WHERE id=:id", id=job_id)
@@ -330,17 +420,8 @@ async def test_rebuild_enqueue_failure_rolls_back_all_commands(db, monkeypatch):
     assert await sql(db, "SELECT count(*) FROM outbox_message") == 1
 
 
-def test_legacy_cli_rejects_unsupported_limit(monkeypatch):
-    from app.cli.drain_delivery_outbox import main
-
-    monkeypatch.setattr("sys.argv", ["drain_delivery_outbox", "--limit", "1"])
-    with pytest.raises(SystemExit) as result:
-        main()
-    assert result.value.code == 2
-
-
 async def test_legacy_migration_preserves_id_and_completed_receipt(db, monkeypatch):
-    import importlib.util
+    await distribution_schema(db, "downgrade")
     import uuid
 
     from alembic.migration import MigrationContext
@@ -348,16 +429,8 @@ async def test_legacy_migration_preserves_id_and_completed_receipt(db, monkeypat
     from sqlalchemy import text
 
     path = ROOT / "alembic/versions/20260911_0007_durable_delivery.py"
-    spec = importlib.util.spec_from_file_location("info_delivery_migration", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    rename_path = ROOT / "alembic/versions/20261015_0014_knowfeed_rename.py"
-    rename_spec = importlib.util.spec_from_file_location(
-        "rename_migration", rename_path
-    )
-    rename = importlib.util.module_from_spec(rename_spec)
-    rename_spec.loader.exec_module(rename)
+    module = run_path(str(path))
+    rename = run_path(str(ROOT / "alembic/versions/20261015_0014_knowfeed_rename.py"))
 
     async def migrate(fn):
         async with db() as s, s.begin():
@@ -365,13 +438,13 @@ async def test_legacy_migration_preserves_id_and_completed_receipt(db, monkeypat
 
             def apply(conn):
                 with Operations.context(MigrationContext.configure(conn)):
-                    rename.downgrade()
+                    rename["downgrade"]()
                     fn()
-                    rename.upgrade()
+                    rename["upgrade"]()
 
             await connection.run_sync(apply)
 
-    await migrate(module.downgrade)
+    await migrate(module["downgrade"])
     async with db() as s:
         version = await upload(s, monkeypatch)
         record = await historical_distribution(s, version)
@@ -391,7 +464,7 @@ async def test_legacy_migration_preserves_id_and_completed_receipt(db, monkeypat
             },
         )
         await s.commit()
-    await migrate(module.upgrade)
+    await migrate(module["upgrade"])
     assert (
         await sql(db, "SELECT count(*) FROM outbox_message WHERE id=:id", id=message_id)
         == 1
@@ -419,7 +492,7 @@ async def test_legacy_migration_preserves_id_and_completed_receipt(db, monkeypat
             deduplication_key="migration-roundtrip-new-command",
         )
     with pytest.raises(DBAPIError, match="drain or restore backup"):
-        await migrate(module.downgrade)
+        await migrate(module["downgrade"])
     assert (
         await sql(db, "SELECT to_regclass('delivery_outbox_message_legacy')")
         is not None
@@ -433,14 +506,14 @@ async def test_legacy_migration_preserves_id_and_completed_receipt(db, monkeypat
     )
     before_count = await sql(db, "SELECT count(*) FROM outbox_message")
     before_receipts = await sql(db, "SELECT count(*) FROM inbox_message")
-    await migrate(module.downgrade)
+    await migrate(module["downgrade"])
     assert (
         await sql(
             db, "SELECT state FROM delivery_outbox_message WHERE id=:id", id=message_id
         )
         == "completed"
     )
-    await migrate(module.upgrade)
+    await migrate(module["upgrade"])
     assert await sql(db, "SELECT count(*) FROM outbox_message") == before_count
     assert await sql(db, "SELECT count(*) FROM inbox_message") == before_receipts
     assert (

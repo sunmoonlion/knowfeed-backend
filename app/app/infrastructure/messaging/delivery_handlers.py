@@ -21,22 +21,6 @@ async def index(session, payload):
         raise RuntimeError("search_index_failed")
 
 
-async def settle_retired_distribution(session, payload):
-    # The durable consumer commits this update and the inbox receipt together.
-    from sqlalchemy import update
-
-    from app.infrastructure.models.info import DistributionRecord
-
-    await session.execute(
-        update(DistributionRecord)
-        .where(
-            DistributionRecord.id == uuid.UUID(payload["distribution_id"]),
-            DistributionRecord.status.in_(("pending", "running", "failed")),
-        )
-        .values(status="cancelled", last_error="distribution_pipeline_retired")
-    )
-
-
 async def run_supply_job(session, payload):
     # 作业自己管事务、尝试与重试（JobRunner）：业务上的失败是需求项的终态，不是投递失败
     from app.bootstrap.supply import build_job_runner
@@ -80,8 +64,6 @@ def get_delivery_handlers() -> dict[str, Handler]:
         TOPIC: notify_owner,
         "knowfeed.crawl.v1": crawl,
         "knowfeed.index.v1": index,
-        "knowfeed.distribution.dispatch.v1": settle_retired_distribution,
-        "info.distribution.dispatch.v1": settle_retired_distribution,
         "knowfeed.supply.job.v1": run_supply_job,
         "knowfeed.supply.directory.refresh.v1": refresh_security_directory,
         "knowfeed.supply.channel.trial.v1": run_channel_trial,

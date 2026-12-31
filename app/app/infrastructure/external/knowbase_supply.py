@@ -39,11 +39,11 @@ from app.domain.processing_order import (
     SourceReturn,
 )
 from app.domain.supply.models import SupplyError
-from app.infrastructure.external.knowbase_app import (
-    KnowbaseAppNotConfiguredError,
+from app.infrastructure.external.service_token import (
+    ServiceNotConfigured,
     ServiceTokenProvider,
 )
-from core.config import Settings, get_settings
+from core.config import get_settings
 
 SUPPLY_SCOPE = "knowbase:user-data-supply"
 READ_SCOPE = "knowbase:user-data-read"
@@ -551,32 +551,17 @@ def knowbase_relation(
     return values
 
 
-def supply_settings(settings: Settings, relation: dict[str, str]) -> Settings:
-    """令牌提供者读的是 knowbase_app_service_* 这组：换成这条关系自己的身份。"""
-    return settings.model_copy(
-        update={
-            "knowbase_app_service_client_id": relation["client_id"],
-            "knowbase_app_service_client_secret": relation["client_secret"],
-            "knowbase_app_service_scope": relation["scope"],
-            "knowbase_app_service_discovery_url": relation["discovery_url"],
-            "knowbase_app_service_backchannel_endpoint": relation[
-                "backchannel_endpoint"
-            ],
-        }
-    )
-
-
 @lru_cache(maxsize=1)
 def get_knowbase_supply() -> HttpKnowbase:
     settings = get_settings()
     relation = supply_relation()
     if relation is None:
-        raise KnowbaseAppNotConfiguredError(
+        raise ServiceNotConfigured(
             "knowbase user-data-supply relation is not configured"
         )
     return HttpKnowbase(
         base_url=relation["internal_url"].rstrip("/") + SUPPLY_PATH,
-        tokens=ServiceTokenProvider(supply_settings(settings, relation)),
+        tokens=ServiceTokenProvider(settings, relation),
         timeout_seconds=settings.knowbase_supply_timeout_seconds,
     )
 
@@ -586,11 +571,9 @@ def get_knowbase_reader() -> HttpKnowbaseReader:
     settings = get_settings()
     relation = read_relation()
     if relation is None:
-        raise KnowbaseAppNotConfiguredError(
-            "knowbase user-data-read relation is not configured"
-        )
+        raise ServiceNotConfigured("knowbase user-data-read relation is not configured")
     return HttpKnowbaseReader(
         base_url=relation["internal_url"].rstrip("/") + SUPPLY_PATH,
-        tokens=ServiceTokenProvider(supply_settings(settings, relation)),
+        tokens=ServiceTokenProvider(settings, relation),
         timeout_seconds=settings.knowbase_supply_timeout_seconds,
     )

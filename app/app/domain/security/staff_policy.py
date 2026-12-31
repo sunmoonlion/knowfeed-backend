@@ -28,15 +28,6 @@ ACTIONS = {
         "knowfeed.supervisor",
         "knowfeed.collect_ops"
     ],
-    "list_distributions": [
-        "knowfeed.audit"
-    ],
-    "get_distribution": [
-        "knowfeed.audit"
-    ],
-    "update_distribution_status": [],
-    "retired_distribution_action": [],
-    "create_knowledge_distribution": [],
     "register_channel": [
         "knowfeed.register"
     ],
@@ -209,4 +200,4 @@ PAGES = {
         "knowfeed.collect_ops"
     ]
 }
-VERSION = "fbb748af8ecbf3e71d98324ceac1da37fb1046425df3d24a173e441645abeacf"
+VERSION = "96052a6d83569295044e5e11e197ff4a1a3c7d901b0975554c4f96d33fbc155f"
