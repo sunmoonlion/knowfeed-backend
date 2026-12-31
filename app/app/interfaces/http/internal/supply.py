@@ -27,6 +27,7 @@ from app.application.classification_replica import Pending, check_research
 from app.application.errors.exceptions import AppException
 from app.application.supply.demands import DemandService
 from app.application.supply.directory import MAX_RESULTS, SecurityDirectory
+from app.application.supply.fulfilment import visible_receipt
 from app.application.supply.matching import PreMatch
 from app.application.supply.provider_query import SourceDiscovery
 from app.domain.supply.models import (
@@ -190,7 +191,7 @@ def _read(
                 readings=list(i.readings),
                 status=i.status,
                 reason=i.reason,
-                receipt=i.receipt,
+                receipt=visible_receipt(i.receipt),
                 updated_at=i.updated_at,
             )
             for i in items

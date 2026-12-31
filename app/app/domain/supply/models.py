@@ -32,13 +32,8 @@ TERMINAL: frozenset[str] = frozenset(
 )
 # 只往前走（0045 第 2.5 节）：迟到的事件不能把已取消、超时改成已就绪；超时的项准用户撤（三审第 15 条）
 _FORWARD: dict[str, frozenset[str]] = {
-    "accepted": frozenset(
-        {"fetching", "ready", "unsatisfiable", "cancelled", "timeout", "failed"}
-    ),
-    "fetching": frozenset(
-        {"ready", "partial", "failed", "unsatisfiable", "cancelled", "timeout"}
-    ),
-    "timeout": frozenset({"cancelled"}),
+    "accepted": frozenset({"fetching", "ready", "unsatisfiable", "timeout", "failed"}),
+    "fetching": frozenset({"ready", "partial", "failed", "unsatisfiable", "timeout"}),
 }
 Reading = Literal["original", "text", "pages", "table"]
 READINGS: tuple[Reading, ...] = ("original", "text", "pages", "table")
@@ -69,6 +64,16 @@ def can_move(current: str, target: str) -> bool:
     return target in _FORWARD.get(current, frozenset())
 
 
+UNVERIFIED_DELIVERY = frozenset(
+    {
+        "original_unknown",
+        "original_review",
+        "original_changed",
+        "provider_outcome_unknown",
+    }
+)
+
+
 # 需求项结束时的原因（稳定的编码，给应用与管理端认；0045 第 2.5 节、第四节）。
 # 「无法满足」分几种：这类数据还取不到、渠道里没有这一份、网站审不过或没人审、渠道停用。
 REASON_NO_CHANNEL = "no_channel"  # 这类数据我们还取不到（来源目录里没有能供的渠道）
@@ -90,9 +95,6 @@ REASON_RENDER_UNAVAILABLE = "render_unavailable"
 REASON_SUBSCRIPTION_ENDED = "subscription_ended"  # 订阅到期、撤了，它生成的在途项取消
 REASON_DEADLINE = "deadline_passed"  # 过了「最晚什么时候要」还没办完：超时
 REASON_SUBSCRIPTION_EXPIRED = "subscription_expired"  # 订阅到期，它生成的在途项取消
-# 为用户采集的原件要走 knowbase「为某用户采集」那条路；它还没上（404、405）就不交付，
-# 绝不改走公开原件层（二审第 1 条）
-REASON_AWAITING_KNOWBASE = "awaiting_knowbase"
 # 法定披露的原件要有主体（knowbase 公开原件层的描述）；渠道配置没写主体的这一项单独失败
 REASON_SUBJECT_REQUIRED = "subject_required"
 # 网址落在目录型渠道（巨潮这类）的网站上：目录型只按描述取，请按描述要（二审第 4 条）
@@ -372,6 +374,24 @@ class DemandItem:
     retry_of: str | None = None  # 「再试一次」挂在哪一项下（0045 第 2.5 节）
     declared_public: bool = False
 
+    checking_readings: bool = False
+
+    @property
+    def awaiting(self) -> bool:
+        return (
+            self.status in {"accepted", "fetching"}
+            or (self.status == "timeout" and not self.receipt)
+            or (self.status == "partial" and self.checking_readings)
+        )
+
+    @property
+    def retryable(self) -> bool:
+        return (
+            self.status in {"failed", "unsatisfiable", "timeout"}
+            and not self.awaiting
+            and self.reason not in UNVERIFIED_DELIVERY
+        )
+
     @property
     def target_text(self) -> str:
         """合流、去重用：描述键，或网址。"""
@@ -399,19 +419,6 @@ def basis_of(demand: Demand, item: DemandItem) -> dict[str, object]:
         "confirmation_id": demand.confirmation_id,
         "item_id": item.confirmation_item,
     }
-
-
-class Reference(tuple[str, str]):
-    """公开原件的引用记录：保留 (subject, ref) 二元组形状，同时挂上该受益人自己的依据。"""
-
-    basis: dict[str, object]
-
-    def __new__(
-        cls, subject: str, ref: str, basis: dict[str, object] | None = None
-    ) -> Reference:
-        instance = super().__new__(cls, (subject, ref))
-        instance.basis = dict(basis or {})
-        return instance
 
 
 def check_demand(
@@ -684,7 +691,6 @@ class OriginalDelivery:
     owner_subject: str
     knowbase_material_id: str
     knowbase_version_no: int
-    readings: tuple[str, ...]
     delivered_at: datetime
     handoff: str | None
     publication: dict[str, object] | None

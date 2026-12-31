@@ -26,6 +26,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.application.ports.supply import ReadingCheck
+from app.application.supply.fulfilment import awaiting_reading
 from app.domain.processing_order import ProcessingOrder
 from app.domain.supply.models import REASON_NO_ONE_WAITING
 from app.domain.supply.schedule import (
@@ -50,7 +52,14 @@ from app.infrastructure.models.supply import (
     SupplyJob,
     SupplyTurn,
 )
-from app.infrastructure.repositories.supply import JOB_TOPIC, OPEN_JOB, still_waiting
+from app.infrastructure.repositories.supply import (
+    CHECK_AFTER,
+    JOB_TOPIC,
+    OPEN_JOB,
+    _item,
+    still_waiting,
+)
+from app.infrastructure.repositories.supply_status import enqueue_status
 
 DISPATCH_LOCK = "knowfeed.supply.dispatch"
 RATE_LOCK = "knowfeed.supply.rate"
@@ -159,6 +168,73 @@ class SqlScheduleRepository:
     async def fetched_today(self, now: datetime) -> dict[str, int]:
         async with self._sessions()() as session:
             return await _fetched_today(session, now)
+
+    async def reading_checks(self, now: datetime, limit: int) -> list[ReadingCheck]:
+        """Claim only a lookup, committing the time limit before the network call."""
+        async with self._sessions()() as session, session.begin():
+            due = await session.execute(
+                select(SupplyDemandItem, SupplyDemand)
+                .join(SupplyDemand)
+                .where(
+                    SupplyDemandItem.reading_check_at <= now,
+                    SupplyDemandItem.status == "partial",
+                )
+                .order_by(SupplyDemandItem.reading_check_at, SupplyDemandItem.id)
+                .limit(limit)
+                .with_for_update(skip_locked=True, of=SupplyDemandItem)
+            )
+            claimed = []
+            for row, demand in due:
+                if demand.deadline and demand.deadline <= now:
+                    row.reading_check_at = None
+                    continue
+                row.reading_check_at = now + CHECK_AFTER
+                claimed.append(
+                    ReadingCheck(demand.owner_subject, _item(row), row.reading_check_at)
+                )
+            return claimed
+
+    async def save_check(
+        self, check: ReadingCheck, at: datetime, status: str, receipt: dict[str, object]
+    ) -> bool:
+        async with self._sessions()() as session, session.begin():
+            row = await session.scalar(
+                select(SupplyDemandItem)
+                .join(SupplyDemand)
+                .where(
+                    SupplyDemandItem.id == uuid.UUID(check.item.id),
+                    SupplyDemandItem.status == "partial",
+                    SupplyDemandItem.reading_check_at == check.until,
+                    SupplyDemandItem.receipt == check.item.receipt,
+                    SupplyDemand.owner_subject == check.owner,
+                    or_(SupplyDemand.deadline.is_(None), SupplyDemand.deadline > at),
+                )
+                .with_for_update(of=SupplyDemandItem)
+            )
+            if (
+                not row
+                or at >= check.until
+                or status not in ("ready", "partial")
+                or row.receipt == receipt
+            ):
+                return False
+            await session.execute(
+                text("""
+                INSERT INTO supply_reading_history(item_id,recorded_at,receipt)
+                SELECT id,updated_at,receipt FROM supply_demand_item WHERE id=:id
+            """),
+                dict(id=row.id),
+            )
+            row.receipt = receipt
+            row.status = status
+            if status == "ready":
+                row.reason = None
+            if not awaiting_reading(receipt):
+                row.reading_check_at = None
+            row.updated_at = at
+            await session.flush()
+            await enqueue_status(session, {row.demand_id}, at)
+            return True
 
     async def add_process_jobs(
         self, pending: list[ProcessingOrder], now: datetime

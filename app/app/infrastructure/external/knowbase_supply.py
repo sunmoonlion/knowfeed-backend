@@ -21,15 +21,23 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
-from typing import Any, Protocol, TypeGuard
+from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from app.domain.original_evidence import Origin
-from app.domain.processing_order import ProcessingOrder, ProcessingProgress
-from app.domain.supply.models import REASON_AWAITING_KNOWBASE, SupplyError
+from app.domain.processing_order import (
+    CollectedOriginalRead,
+    HandoffItem,
+    HandoffResult,
+    ProcessingOrder,
+    ProcessingProgress,
+    PublicOriginalRead,
+    ReferencesRead,
+)
+from app.domain.supply.models import SupplyError
 from app.infrastructure.external.knowbase_app import (
     KnowbaseAppNotConfiguredError,
     ServiceTokenProvider,
@@ -39,17 +47,6 @@ from core.config import Settings, get_settings
 SUPPLY_SCOPE = "knowbase:user-data-supply"
 READ_SCOPE = "knowbase:user-data-read"
 SUPPLY_PATH = "/api/internal/v2/user-data"
-
-
-def _receipt(row: object) -> TypeGuard[dict[str, Any]]:
-    return (
-        isinstance(row, dict)
-        and isinstance(row.get("material_id"), str)
-        and bool(row["material_id"].strip())
-        and type(row.get("version_no")) is int
-        and row["version_no"] > 0
-        and type(row.get("created")) is bool
-    )
 
 
 def _unknown() -> SupplyError:
@@ -88,15 +85,13 @@ class HttpKnowbase:
         source_url: str,
         beneficiaries: list[dict[str, object]],
         default_description: dict[str, object] | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[CollectedOriginalRead]:
         """为用户采集的一份原件（0045 第 3.5 节「非公开的内容只存一份、每个用户各得一份
         自己名下的资料」）：`POST /service/collected-originals`，查询参数写渠道、渠道内编号、
         渠道审定的许可档、出处、文件名；multipart：`file` 是原件字节，`beneficiaries`
         是 JSON `[{subject, prefill, item_ref, basis}]`（预填的描述只用在这个人自己那份），
         `default_description` 是渠道条目给的未确认候选描述（`confirmed: false`）。回
-        `[{subject, item_ref, material_id, version_no, created, readings, renditions}]`。
-        按受益人和需求项核对实际就绪种类及版本引用。knowbase
-        这条路没上（404、405）抛 409 `awaiting_knowbase`，调用方不交付，绝不改走公开原件层。"""
+        `[{subject, item_ref, material_id, version_no, created, sha256}]`。读法按原交接另查。"""
         data: dict[str, str] = {
             "beneficiaries": json.dumps(beneficiaries, ensure_ascii=False)
         }
@@ -120,25 +115,18 @@ class HttpKnowbase:
         # A response to a multi-user handoff must account for every request
         # exactly once before even one beneficiary may proceed to processing.
         expected = {(b["subject"], b["item_ref"]) for b in beneficiaries}
-        if not expected or not isinstance(body, list) or len(body) != len(expected):
+        try:
+            receipts = TypeAdapter(list[CollectedOriginalRead]).validate_python(body)
+        except ValidationError:
+            raise _unknown() from None
+        if not expected or len(receipts) != len(expected):
             raise _unknown()
-        receipts: list[dict[str, Any]] = []
-        for row in body:
-            if (
-                not _receipt(row)
-                or not isinstance(row.get("readings"), list)
-                or not isinstance(row.get("renditions"), list)
-            ):
+        digest = hashlib.sha256(content).hexdigest()
+        for row in receipts:
+            line = (row.subject, row.item_ref)
+            if row.sha256 != digest or line not in expected:
                 raise _unknown()
-            owner, ref = row.get("subject"), row.get("item_ref")
-            if (
-                not isinstance(owner, str)
-                or not isinstance(ref, str)
-                or (owner, ref) not in expected
-            ):
-                raise _unknown()
-            expected.remove((owner, ref))
-            receipts.append(row)
+            expected.remove(line)
         return receipts
 
     async def check_subscription(
@@ -191,7 +179,7 @@ class HttpKnowbase:
         topics: tuple[str, ...],
         disclosed_on: str | None,
         source_url: str,
-    ) -> dict[str, Any]:
+    ) -> PublicOriginalRead:
         """交一份法定披露（审核定为 `disclosure` 区的渠道取来的）：进公开原件层，许可由
         knowbase 定为「可以经专家给别人用」。描述按渠道给的，不带任何用户的预填。"""
         params: list[tuple[str, str]] = [
@@ -216,32 +204,39 @@ class HttpKnowbase:
         body = await self._deliver(
             origin, "/service/public-originals", params=params, content=content
         )
-        if (
-            not _receipt(body)
-            or body.get("sha256") != hashlib.sha256(content).hexdigest()
-        ):
+        try:
+            receipt = PublicOriginalRead.model_validate(body)
+        except ValidationError:
+            raise _unknown() from None
+        if receipt.sha256 != hashlib.sha256(content).hexdigest():
             raise _unknown()
-        return body
+        return receipt
 
     async def add_references(
         self, material_id: str, version_no: int, references: Sequence[tuple[str, str]]
     ) -> int:
-        payload_refs: list[dict[str, object]] = []
-        for item in references:
-            s, r = item
-            ref_dict: dict[str, object] = {"subject": s, "ref": r}
-            # 公开引用契约只有 subject/ref；ref 已指向留存的需求依据。
-            # collected 的 beneficiaries 才接受结构化 basis，不能混用。
-            payload_refs.append(ref_dict)
-        body = await self._call(
-            "POST",
-            f"/service/public-originals/{material_id}/references",
-            json_body={
-                "version_no": version_no,
-                "references": payload_refs,
-            },
-        )
-        return int(body["recorded"])
+        lines = list(dict.fromkeys(references))
+        try:
+            body = await self._call(
+                "POST",
+                f"/service/public-originals/{material_id}/references",
+                json_body={
+                    "version_no": version_no,
+                    "references": [{"subject": s, "ref": r} for s, r in lines],
+                },
+            )
+            result = ReferencesRead.model_validate(body)
+        except (httpx.TransportError, ValidationError, TimeoutError):
+            raise _unknown() from None
+        except SupplyError as exc:
+            if exc.status in (400, 401, 403, 409, 422):
+                raise SupplyError(
+                    409, "original_review", "public reference refused"
+                ) from exc
+            raise _unknown() from exc
+        if result.recorded != len(lines):
+            raise _unknown()
+        return result.recorded
 
     async def processing_grant(self, order: ProcessingOrder) -> str:
         body = await self._call(
@@ -282,6 +277,18 @@ class HttpKnowbase:
             "POST", "/processing/withdrawals", json_body=order.model_dump(mode="json")
         )
         self._verified_status(order, result)
+
+    async def handoff_readings(self, item: HandoffItem) -> HandoffResult:
+        try:
+            body = await self._send(
+                "GET", f"/processing/handoffs/{item.handoff}", check=item
+            )
+            result = HandoffResult.model_validate(body)
+        except (httpx.TransportError, ValidationError) as error:
+            raise _unknown() from error
+        if not result.matches(item):
+            raise _unknown()
+        return result
 
     async def processing_progress(self, order: ProcessingOrder) -> str:
         body = await self._call("GET", f"/processing/attempts/{order.operation}")
@@ -390,10 +397,10 @@ class HttpKnowbase:
                 data=data,
                 origin=origin,
             )
-        except httpx.TransportError:
+        except (httpx.TransportError, TimeoutError):
             raise _unknown() from None
         except SupplyError as exc:
-            if exc.status >= 500:
+            if exc.status >= 500 or exc.status in (404, 405, 408):
                 raise _unknown() from None
             raise
 
@@ -408,8 +415,14 @@ class HttpKnowbase:
         files: dict[str, Any] | None = None,
         data: dict[str, str] | None = None,
         origin: Origin | None = None,
+        check: HandoffItem | None = None,
     ) -> Any:
-        token = await self.tokens.get_token()
+        try:
+            token = await self.tokens.get_token()
+        except (httpx.HTTPError, RuntimeError, ValueError, TimeoutError) as exc:
+            raise SupplyError(
+                503, "knowbase_identity", "service identity unavailable"
+            ) from exc
         async with httpx.AsyncClient(
             timeout=self.timeout_seconds, transport=self.transport
         ) as client:
@@ -425,19 +438,17 @@ class HttpKnowbase:
                     "Authorization": f"Bearer {token}",
                     "Accept": "application/json",
                     **(origin.header() if origin else {}),
+                    **({"X-SunMoon-Item": check.encoded()} if check else {}),
                 },
             )
         try:
             body = response.json()
         except ValueError:
             body = {}
+        if 300 <= response.status_code < 400:
+            raise _unknown()
         if response.status_code >= 400:
             code = body.get("code") if isinstance(body, dict) else None
-            if files is not None and response.status_code in (404, 405) and not code:
-                # knowbase 还没有「为某用户采集」这条路（路由不在）：不交付，也不重试
-                raise SupplyError(
-                    409, REASON_AWAITING_KNOWBASE, "knowbase has no collected originals"
-                )
             # knowbase 说「不对」的照实转；它暂时不可用的标成可重试
             status = response.status_code if response.status_code < 500 else 503
             raise SupplyError(status, str(code or "knowbase_error"), "knowbase refused")

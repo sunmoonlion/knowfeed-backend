@@ -7,11 +7,12 @@ knowbase、巨潮、对象存储换成假的，需求、作业、尝试走真数
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from statement_support import mapped
@@ -22,7 +23,15 @@ from app.application.supply.demands import DemandService
 from app.application.supply.jobs import JobRunner
 from app.application.supply.processing import statements_from_pages
 from app.application.supply.scheduler import Scheduler
-from app.domain.processing_order import ProcessingOrder
+from app.domain.processing_order import (
+    CollectedOriginalRead,
+    HandoffResult,
+    Kind,
+    ProcessingOrder,
+    PublicOriginalRead,
+    ReadingResult,
+    processing_rules,
+)
 from app.domain.securities.report_statements import PageWords, Word
 from app.domain.supply.models import DemandItemIn, DescriptionKey, Entry, SupplyError
 from app.infrastructure.repositories.supply import SqlSupplyRepository
@@ -32,6 +41,26 @@ WORDS = Path(__file__).parent / "fixtures" / "securities" / "report_words"
 EXPECTED = json.loads((WORDS / "expected.json").read_text())
 KEY = DescriptionKey("000858.SZ", "annual_report", date(2025, 1, 1), date(2025, 12, 31))
 PDF = b"%PDF-1.7 wuliangye-2025"
+
+
+def material_no(number: int, copy: int = 0) -> str:
+    return str(UUID(int=number * 1000 + copy, version=4))
+
+
+def only_material(receipt: dict[str, object]):
+    parts = receipt["materials"]
+    assert isinstance(parts, list)
+    [part] = parts
+    assert isinstance(part, dict)
+    return part
+
+
+def ready_kinds(item):
+    part = only_material(item.receipt)
+    return [
+        "original",
+        *sorted(k for k, r in part["assessments"].items() if r["state"] == "ready"),
+    ]
 
 
 def pages(name: str) -> list[PageWords]:
@@ -50,7 +79,11 @@ class Clock:
 
 
 def upload_order(
-    material_id, kind="pages", rule="pages-pdfplumber-1", owner="alice", version=1
+    material_id,
+    kind: Kind = "pages",
+    rule="pages-pdfplumber-1",
+    owner="alice",
+    version=1,
 ):
     return ProcessingOrder(
         owner=owner,
@@ -73,6 +106,19 @@ class FakeKnowbase:
         self.progress = "ready"
         self.orders = []
         self.results = {}
+        self.ready = {}
+        self.review = {}
+        self.checked = []
+        self.writes: list[tuple[str, str]] = []
+        self.subscriptions: dict[tuple[str, int], dict] = {}
+
+    async def check_subscription(self, subscription_id, revision, subject):
+        return self.subscriptions.get((subscription_id, revision))
+
+    def holder(self, grant_id, kind):
+        [order] = [o for o in self.orders if str(o.operation) == grant_id]
+        assert kind == order.kind
+        return order.owner
 
     async def check_confirmation(self, confirmation_id, subject):
         found = self.confirmations.get(confirmation_id)
@@ -86,7 +132,12 @@ class FakeKnowbase:
         self.calls.append(("deliver", kw["channel_doc_id"]))
         self.delivered.append(kw)
         number = len(self.delivered)
-        return {"material_id": f"m-{number}", "version_no": 1, "created": self.created}
+        return PublicOriginalRead(
+            material_id=material_no(number),
+            version_no=1,
+            created=self.created,
+            sha256=hashlib.sha256(kw["content"]).hexdigest(),
+        )
 
     async def deliver_collected(self, **kw):
         """为用户采集：每位受益人各得一份自己名下的资料。"""
@@ -96,21 +147,63 @@ class FakeKnowbase:
         self.delivered.append(kw)
         number = len(self.delivered)
         return [
-            {
-                "subject": b["subject"],
-                "item_ref": b["item_ref"],
-                "material_id": f"m-{number}-{n}",
-                "version_no": 1,
-                "created": self.created,
-                "readings": [],
-                "renditions": [],
-            }
+            CollectedOriginalRead(
+                subject=b["subject"],
+                item_ref=b["item_ref"],
+                material_id=material_no(number, n),
+                version_no=1,
+                created=self.created,
+                sha256=hashlib.sha256(kw["content"]).hexdigest(),
+            )
             for n, b in enumerate(kw["beneficiaries"], start=1)
         ]
 
     async def add_references(self, material_id, version_no, references):
         self.calls.append(("references", sorted(references)))
         return len(references)
+
+    async def handoff_readings(self, item):
+        self.checked.append(item)
+        readings = {}
+        for kind in item.kinds:
+            earlier = next(
+                (
+                    o
+                    for o in reversed(self.orders)
+                    if o.material_id == item.material_id
+                    and o.version_no == item.version_no
+                    and o.kind == kind
+                ),
+                None,
+            )
+            state = self.results.get(str(earlier.operation)) if earlier else None
+            if state == "ready" or kind in self.ready.get(item.material_id, set()):
+                evidence = ReadingResult(
+                    state="ready",
+                    operation=earlier.operation if earlier else uuid4(),
+                    rule=processing_rules("application/pdf")[kind],
+                    rendition_no=1,
+                    sha256="a" * 64,
+                )
+                if kind in self.review.get(item.subject, set()):
+                    evidence = evidence.model_copy(
+                        update={"state": "review", "reason": "evidence"}
+                    )
+                readings[kind] = evidence
+            elif earlier and earlier.handoff == item.handoff:
+                readings[kind] = ReadingResult(
+                    state=state or "checking",
+                    operation=earlier.operation,
+                    rule=earlier.rule,
+                )
+            else:
+                readings[kind] = ReadingResult(
+                    state="missing",
+                    rule=processing_rules("application/pdf")[kind]
+                    if self.delivered[-1]["content"].startswith(b"%PDF")
+                    else "text-1",
+                )
+        return HandoffResult(request=item.digest(), readings=readings)
 
     async def processing_grant(self, order):
         self.orders.append(order)
@@ -353,31 +446,35 @@ async def test_one_shared_job_delivers_to_knowbase_and_settles_every_waiting_ite
     kinds = [c[0] for c in w.knowbase.calls]
     assert kinds == [
         "deliver",
+        "references",
         "grant",
         "pages",
         "check",
         "grant",
         "facts",
         "check",
-        "references",
     ]
     refs = dict(w.knowbase.calls)["references"]
+    assert isinstance(refs, list)
     assert [s for s, _ in refs] == ["alice", "bob"]
-    raw, problems = dict(w.knowbase.calls)["facts"]
+    facts = dict(w.knowbase.calls)["facts"]
+    assert isinstance(facts, tuple)
+    raw, problems = facts
     assert problems and all("code" not in r and "rule" not in r for r in raw)
     standard = mapped(raw)
     assert any(s["code"] == "BS.TOTAL_ASSETS" for s in standard) and raw
     _, a_items = await w.demands.get("knowbench", a.id)
-    assert [(i.status, i.receipt["readings"]) for i in a_items] == [
+    assert [(i.status, ready_kinds(i)) for i in a_items] == [
         ("ready", ["original", "pages", "table"])
     ]
     _, b_items = await w.demands.get("knowbench", b.id)
-    assert b_items[0].status == "ready" and b_items[0].receipt["material_id"] == "m-1"
+    assert b_items[0].status == "ready" and only_material(b_items[0].receipt)[
+        "material_id"
+    ] == material_no(1)
     assert await sql(db, "SELECT count(*) FROM supply_original") == 1
-    assert (
-        await sql(db, "SELECT knowbase_material_id FROM supply_original_delivery")
-        == "m-1"
-    )
+    assert await sql(
+        db, "SELECT knowbase_material_id FROM supply_original_delivery"
+    ) == material_no(1)
     assert await sql(db, "SELECT status FROM supply_job") == "done"
     # 跑过的作业再投一次什么也不做
     assert await w.runner.run(job_id) == "skipped"
@@ -492,7 +589,7 @@ async def test_a_disclosure_window_delivers_each_announcement_as_its_own_materia
     job_id = str(await sql(db, "SELECT id FROM supply_job"))
     assert await w.runner.run(job_id) == "done"
     kinds = [c[0] for c in w.knowbase.calls]
-    assert kinds == ["deliver", "grant", "pages", "check", "references"] * 2  # 不抽表
+    assert kinds == ["deliver", "references", "grant", "pages", "check"] * 2  # 不抽表
     first = w.knowbase.delivered[0]
     assert (first["doc_type"], first["topics"], first["edition"]) == (
         "interim_announcement",
@@ -502,5 +599,7 @@ async def test_a_disclosure_window_delivers_each_announcement_as_its_own_materia
     assert first["period_start"] is None and first["period_end"] is None
     _, items = await w.demands.get("knowbench", demand.id)
     assert items[0].status == "ready"
-    assert [m["material_id"] for m in items[0].receipt["materials"]] == ["m-1", "m-2"]
+    materials = items[0].receipt["materials"]
+    assert isinstance(materials, list)
+    assert [m["material_id"] for m in materials] == [material_no(1), material_no(2)]
     assert await sql(db, "SELECT count(*) FROM supply_original") == 2

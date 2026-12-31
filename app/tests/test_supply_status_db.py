@@ -12,7 +12,7 @@ import httpx
 import pytest
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
-from test_supply_db import KEY, World
+from test_supply_db import KEY, FakeObjects, World, material_no
 
 from app.application.supply.notify import StatusNotifier
 from app.application.supply.retention import OriginalRetention
@@ -203,7 +203,7 @@ async def test_originals_lose_their_content_thirty_days_after_delivery(db):
         JOIN supply_original_delivery d ON d.original_id = o.id
         WHERE o.purged_at IS NOT NULL""",
     )
-    assert row == "m-1"
+    assert row == material_no(1)
     assert await retention.purge_due() == 0
 
     # 以后又取到同一份：内容放回去，从头再留 30 天
@@ -242,7 +242,7 @@ async def test_a_revived_original_is_not_purged_before_it_is_delivered_again(db)
     assert await retention.purge_due() == 1
 
 
-class FailingObjects:
+class FailingObjects(FakeObjects):
     async def delete(self, key):
         raise OSError("storage down")
 

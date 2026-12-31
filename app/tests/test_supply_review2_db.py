@@ -13,7 +13,7 @@ import pytest
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 from test_supply_catalog_db import REG
-from test_supply_db import KEY, refused
+from test_supply_db import KEY, only_material, refused
 from test_supply_schedule_db import job_of, submit
 from test_supply_subscriptions_db import Subs, _search_channel
 from test_supply_web_db import PAGE, SITE, WebWorld, html
@@ -83,28 +83,18 @@ async def test_1_a_disclosure_site_files_by_channel_config_never_by_user_prefill
     assert ("deliver", sent["channel_doc_id"]) in w.knowbase.calls
 
 
-class NotYetKnowbase:
-    """knowbase 的「为某用户采集」路还没上。"""
+async def test_unconfirmed_private_receipt_never_switches_to_public(db, monkeypatch):
+    async def lost(**kw):
+        raise SupplyError(409, "original_unknown", "original receipt unverified")
 
-    def __init__(self, inner) -> None:
-        self.inner = inner
-
-    def __getattr__(self, name):
-        return getattr(self.inner, name)
-
-    async def deliver_collected(self, **kw):
-        raise SupplyError(409, "awaiting_knowbase", "not there")
-
-
-async def test_1_collected_originals_are_not_delivered_until_knowbase_has_the_route(db):
     w = WebWorld(db)
     w.http.pages = {PAGE: html(ARTICLE, PAGE)}
     await w.approve_site(PAGE)
-    w.runner.knowbase = NotYetKnowbase(w.knowbase)  # type: ignore[assignment]
+    monkeypatch.setattr(w.runner.knowbase, "deliver_collected", lost)
     demand, items, _ = await w.submit_url("alice", PAGE)
     assert await w.runner.run(await job_of(db, items[0].id)) == "failed"
     _, items = await w.demands.get("knowbench", demand.id)
-    assert (items[0].status, items[0].reason) == ("unsatisfiable", "awaiting_knowbase")
+    assert (items[0].status, items[0].reason) == ("failed", "original_unknown")
     # 绝不静默改走公开原件层
     assert not any(c[0] == "deliver" for c in w.knowbase.calls)
 
@@ -208,8 +198,11 @@ async def test_5_data_arriving_after_a_timeout_still_lands_in_the_users_column(d
     )
     assert await w.runner.run(job) == "done"
     _, items = await w.demands.get("knowbench", demand.id)
+    assert isinstance(pushed, int)
     # 状态不再前进，回执记上、引用记上、照样推一次状态
-    assert items[0].status == "timeout" and items[0].receipt["material_id"]
+    assert (
+        items[0].status == "timeout" and only_material(items[0].receipt)["material_id"]
+    )
     assert any(c[0] == "references" for c in w.knowbase.calls)
     assert (
         await sql(

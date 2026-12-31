@@ -75,6 +75,7 @@ def test_one_linear_canonical_migration_chain() -> None:
         "20261218_0030_supply_notice.py",
         "20261231_0031_origin_receipt.py",
         "20261231_0032_supply_reading.py",
+        "20261231_0033_handoff_readings.py",
     ]
     previous = None
     for path in revisions:

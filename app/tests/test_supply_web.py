@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from datetime import date, datetime
 from uuid import UUID
@@ -576,8 +577,7 @@ async def test_knowbase_supply_checks_a_subscription_and_sends_a_collected_origi
                     {
                         "subject": "alice",
                         "item_ref": "demand:d:c1",
-                        "readings": [],
-                        "renditions": [],
+                        "sha256": hashlib.sha256(b"<p>x</p>").hexdigest(),
                         "material_id": "m-1",
                         "version_no": 1,
                         "created": True,
@@ -633,7 +633,7 @@ async def test_knowbase_supply_checks_a_subscription_and_sends_a_collected_origi
     body = sent.content
     assert b'name="file"' in body and b"<p>x</p>" in body
     assert b'name="beneficiaries"' in body and "公报".encode() in body
-    assert answered[0]["material_id"] == "m-1"
+    assert answered[0].material_id == "m-1"
 
 
 async def test_page_work_runs_off_the_event_loop():
@@ -674,12 +674,11 @@ async def test_page_work_runs_off_the_event_loop():
     assert threads and threads[0] != threading.get_ident()
 
 
-async def test_collected_originals_wait_for_knowbase_and_never_go_public():
-    """knowbase 的「为某用户采集」路还没上（404、405）：抛 awaiting_knowbase，调用方不交付
-    （二审第 1 条），绝不改走公开原件层。"""
-
+@pytest.mark.parametrize("status", [404, 405])
+async def test_missing_collected_response_does_not_authorize_redelivery(status):
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, json={"detail": "Not Found"})
+        assert request.url.path.endswith("/service/collected-originals")
+        return httpx.Response(status, json={"detail": "Not Found"})
 
     kb = HttpKnowbase(
         base_url="https://knowbase.internal/api/internal/v2/user-data",
@@ -698,7 +697,7 @@ async def test_collected_originals_wait_for_knowbase_and_never_go_public():
             source_url=PAGE,
             beneficiaries=[],
         )
-    assert (caught.value.status, caught.value.code) == (409, "awaiting_knowbase")
+    assert (caught.value.status, caught.value.code) == (409, "original_unknown")
 
 
 def test_urls_the_crawler_will_not_fetch_are_refused_up_front():

@@ -14,7 +14,15 @@ import pytest
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 from test_supply_catalog_db import REG, Desk
-from test_supply_db import KEY, PDF, FakeCatalog, World, refused, upload_order
+from test_supply_db import (
+    KEY,
+    PDF,
+    FakeCatalog,
+    World,
+    ready_kinds,
+    refused,
+    upload_order,
+)
 
 from app.application.supply.matching import PreMatch
 from app.application.supply.scheduler import ChannelLimiter, ProcessingIntake
@@ -213,9 +221,9 @@ async def test_limiter_waits_a_little_inline_and_defers_long_waits(db):
     limiter = ChannelLimiter(
         w.schedule, global_rate=100, clock=w.clock, sleep=sleep, inline_wait=60
     )
-    channel = replace(
-        await w.repo.get_channel("cninfo"), rate_per_minute=1, daily_cap=1
-    )
+    current = await w.repo.get_channel("cninfo")
+    assert current is not None
+    channel = replace(current, rate_per_minute=1, daily_cap=1)
     await limiter.acquire(channel, fetch=True)
     await limiter.acquire(channel, fetch=False)  # 等满一分钟再问
     assert slept == [60.0]
@@ -255,7 +263,8 @@ async def test_a_deferred_job_goes_back_to_the_queue_without_using_an_attempt(db
     assert await sql(db, "SELECT attempts FROM supply_job") == 0
     assert await sql(db, "SELECT not_before FROM supply_job") == until
     # 渠道没记失败；需求照旧在取
-    assert (await w.repo.get_channel("cninfo")).consecutive_failures == 0
+    current = await w.repo.get_channel("cninfo")
+    assert current is not None and current.consecutive_failures == 0
     _, items = await w.demands.get("knowbench", demand.id)
     assert items[0].status == "fetching"
     assert await w.dispatch() == []
@@ -477,7 +486,7 @@ async def test_prematch_eta_grows_with_the_queue_ahead(db):
     for n in range(2015, 2025):
         await submit(w, "alice", year(n))
     after = (await service.check("knowbench", request))[0].eta_seconds
-    assert after > before
+    assert after is not None and before is not None and after > before
     await sql(db, "UPDATE supply_channel SET status = 'paused' WHERE id = 'cninfo'")
     paused = (await service.check("knowbench", request))[0]
     assert (paused.status, paused.eta_seconds) == ("available", None)
@@ -621,7 +630,7 @@ async def test_uploaded_materials_are_pulled_queued_processed_and_written_back(d
     assert ("pages", 2) in calls
     assert not any(kind == "facts" for kind, _ in calls)
     # Markdown：正文，头一个一级标题当标题
-    texts = [v for k, v in calls if k == "text"]
+    texts = [v for k, v in calls if k == "text" and isinstance(v, tuple)]
     assert any(t[1] == "调研纪要" and "工厂" in t[0] for t in texts)
     assert any("a,b" in t[0] for t in texts)
     assert not any(kind == "failed" for kind, _ in calls)
@@ -703,9 +712,10 @@ async def test_questions_and_answers_are_delivered_as_text_and_not_fetched_twice
     delivered = w.knowbase.delivered[0]
     assert delivered["name"].endswith(".md") and delivered["doc_type"] == "ir_qa"
     text = next(v for k, v in w.knowbase.calls if k == "text")
+    assert isinstance(text, tuple)
     assert text[1:] == ("平安银行互动易问答：最近有什么变化", date(2026, 10, 27))
     _, items = await w.demands.get("knowbench", d1.id)
-    assert (items[0].status, items[0].receipt["readings"]) == (
+    assert (items[0].status, ready_kinds(items[0])) == (
         "ready",
         ["original", "text"],
     )
@@ -814,7 +824,12 @@ async def test_upload_table_alone_and_explicit_failure_have_their_own_receipt(db
     [job] = await w.dispatch()
     assert await w.runner.run(job) == "done"
     assert [kind for kind, _ in w.knowbase.calls] == ["grant", "facts", "check"]
-    w.runner.pdf_pages = type("Unreadable", (), {"text_pages": lambda self, pdf: []})()
+
+    class Unreadable:
+        def text_pages(self, pdf: bytes) -> list[tuple[int, str]]:
+            return []
+
+    w.runner.pdf_pages = Unreadable()
     w.knowbase.pending = [upload_order("m", "pages")]
     w.knowbase.progress = "failed"
     assert await intake.pull() == 1
@@ -832,7 +847,7 @@ async def test_lost_page_receipt_and_worker_restart_only_check_the_operation(db)
     w.knowbase.pending = [order]
     w.knowbase.progress = "unconfirmed"
 
-    async def lost(*args):
+    async def lost(grant_id, processor_version, pages):
         w.knowbase.calls.append(("pages", 2))
         raise TimeoutError
 
@@ -876,6 +891,7 @@ async def test_processing_handover_uses_locked_attempt_count(db):
     [job] = await w.dispatch()
     stale = await w.runner.repo.get_job(job)
     await sql(db, "UPDATE supply_job SET attempts=1")
+    assert stale is not None
     assert await w.runner._run_process(stale) == "withdrawn"
     assert w.knowbase.calls == [("check", order.operation)]
 

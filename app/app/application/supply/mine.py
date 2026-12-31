@@ -32,7 +32,6 @@ from app.domain.supply.models import (
 )
 
 APP = "knowfeed"
-RETRYABLE = frozenset({"failed", "timeout", "unsatisfiable"})
 MAX_LISTED = 100
 # 确认条目只写一种读法（knowbase `ConfirmItemIn.reading`）：要了几种的写最费事的那一种
 _READING_ORDER = ("table", "pages", "text", "original")
@@ -250,9 +249,9 @@ class MyDemands:
         if found is None or found[1].owner != owner:
             raise SupplyError(404, "item_not_found", "no such item")
         item, _ = found
-        if item.status not in RETRYABLE:
+        if not item.retryable:
             raise SupplyError(
-                409, "item_not_retryable", "only failed, timed out or unsatisfiable"
+                409, "item_not_retryable", "check the original outcome before retrying"
             )
         again = DemandItemIn(
             item.key,

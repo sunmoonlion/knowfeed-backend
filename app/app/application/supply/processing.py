@@ -222,13 +222,3 @@ def _year_before(day: date) -> date:
         return day.replace(year=day.year - 1)
     except ValueError:
         return day.replace(year=day.year - 1, day=28)
-
-
-def wanted_readings(requested: Iterable[str], done: set[str]) -> str:
-    """需求项该是什么状态：要的都齐了就是已就绪；只要原件的，不因加工失败降级。"""
-    want = set(requested)
-    if want <= done:
-        return "ready"
-    if "original" in done:
-        return "partial"
-    return "failed"

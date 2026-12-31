@@ -16,12 +16,14 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.application.supply.fulfilment import awaiting_reading
 from app.domain.processing_order import ProcessingOrder
 from app.domain.supply.catalog import url_job
 from app.domain.supply.models import (
     REASON_CHANNEL_DISABLED,
     REASON_CONDITIONS_UNMET,
     REASON_DEADLINE,
+    REASON_READINGS_INCOMPLETE,
     REASON_SITE_PENDING,
     REASON_SITE_REJECTED,
     TERMINAL,
@@ -55,6 +57,7 @@ from app.infrastructure.repositories.supply_status import enqueue_status
 JOB_TOPIC = "knowfeed.supply.job.v1"
 OPEN_JOB = ("queued", "running", "waiting")
 SUBMISSION_TTL = timedelta(minutes=5)
+CHECK_AFTER = timedelta(minutes=1)
 
 
 def still_waiting():
@@ -134,6 +137,7 @@ def _item(row: SupplyDemandItem) -> DemandItem:
         prefill=dict(row.prefill or {}),
         retry_of=str(row.retry_of) if row.retry_of else None,
         declared_public=row.declared_public,
+        checking_readings=row.reading_check_at is not None,
     )
 
 
@@ -206,7 +210,6 @@ def _delivery(row: SupplyOriginalDelivery) -> OriginalDelivery:
         owner_subject=row.owner_subject,
         knowbase_material_id=row.knowbase_material_id,
         knowbase_version_no=row.knowbase_version_no,
-        readings=tuple(row.readings or ()),
         delivered_at=row.delivered_at,
     )
 
@@ -724,28 +727,6 @@ class SqlSupplyRepository:
                 dict(op=order.operation, status=status),
             )
 
-    async def prior_public_readings(
-        self, original_id: str, material_id: str, version_no: int
-    ) -> set[str] | None:
-        async with self._sessions()() as session:
-            row = await session.scalar(
-                select(SupplyOriginalDelivery)
-                .where(
-                    SupplyOriginalDelivery.zone == "disclosure",
-                    SupplyOriginalDelivery.owner_subject == "public:disclosure",
-                    SupplyOriginalDelivery.source_verified.is_(True),
-                    SupplyOriginalDelivery.original_id == uuid.UUID(original_id),
-                    SupplyOriginalDelivery.knowbase_material_id == material_id,
-                    SupplyOriginalDelivery.knowbase_version_no == version_no,
-                )
-                .order_by(
-                    SupplyOriginalDelivery.delivered_at.desc(),
-                    SupplyOriginalDelivery.id,
-                )
-                .limit(1)
-            )
-            return set(row.readings) if row and row.readings else None
-
     async def delivered_original(
         self, channel_id: str, channel_doc_id: str, publication: dict[str, object]
     ) -> tuple[Original, OriginalDelivery] | None:
@@ -899,13 +880,12 @@ class SqlSupplyRepository:
                     owner_subject=d.owner_subject,
                     knowbase_material_id=d.knowbase_material_id,
                     knowbase_version_no=d.knowbase_version_no,
-                    readings=sorted(d.readings),
                     delivered_at=d.delivered_at or at,
                 )
                 saved = await session.scalar(
                     stmt.on_conflict_do_update(
                         constraint="uq_supply_delivery_receipt",
-                        set_={"readings": sorted(d.readings)},
+                        set_={"id": SupplyOriginalDelivery.id},
                         where=(SupplyOriginalDelivery.original_id == row.id)
                         & (SupplyOriginalDelivery.channel_id == d.channel_id)
                         & (SupplyOriginalDelivery.channel_doc_id == d.channel_doc_id)
@@ -1077,12 +1057,22 @@ async def settle_rows(
             changed.add(row.demand_id)
             count += 1
             continue
-        if row.status == "timeout" and status == "cancelled" and bool(row.receipt):
-            # 超时后数据已经到了并记上回执的，不再改已取消
-            continue
-        if not can_move(row.status, status):
+        if status == "cancelled":
+            if not _item(row).awaiting:
+                continue
+        elif not can_move(row.status, status):
             continue  # 迟到的事件不能把已取消、超时改成已就绪
         row.status = status
+        row.reading_check_at = (
+            at + CHECK_AFTER
+            if (
+                status == "partial"
+                and reason == REASON_READINGS_INCOMPLETE
+                and receipt
+                and awaiting_reading(receipt)
+            )
+            else None
+        )
         row.updated_at = at
         if reason is not None:
             row.reason = reason[:200]

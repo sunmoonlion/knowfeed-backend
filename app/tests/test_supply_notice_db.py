@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy import text
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
-from test_supply_db import KEY, World
+from test_supply_db import KEY, World, material_no
 from test_supply_status_db import events
 
 pytestmark = pytest.mark.asyncio
@@ -144,3 +144,47 @@ async def test_receipt_recovery_looks_up_first_and_does_not_send_twice():
         assert found and found.state == "received"
     assert calls == ["GET", "GET", "GET", "POST", "GET", "GET"]
     assert current.await_count == 2
+
+
+async def test_only_the_owner_sees_approved_editions_and_missing_readings(db):
+    from uuid import UUID
+
+    from app.application.errors.exceptions import NotFoundError
+    from app.infrastructure.repositories.supply_notices import result
+
+    w = World(db)
+    w.knowbase.review["alice"] = {"table"}
+    w.confirm("conf-1", "alice", KEY)
+    _, [item], _ = await w.submit()
+    assert await w.runner.run(str(await sql(db, "select id from supply_job"))) == "done"
+    [row] = await notices(db)
+    event = UUID(row["event"])
+    async with db.begin() as session:
+        with pytest.raises(NotFoundError):
+            await result(session, "bob", event)
+        outcome = await result(session, "alice", event)
+        assert outcome.status == "partial" and all(
+            line.status != "ready" for line in outcome.lines
+        )
+        [line] = outcome.lines
+        assert line.item == UUID(item.id)
+        assert line.status == "partial"
+        assert line.requested == list(item.readings)
+        [part] = line.materials
+        assert (str(part.material_id), part.version_no) == (material_no(1), 1)
+        assert part.readings["pages"].state == "ready"
+        assert part.readings["pages"].rendition_no == 1
+        assert part.readings["table"].state == "review"
+        assert part.readings["table"].reason == "evidence"
+        out = outcome.model_dump_json()
+        assert all(
+            tag not in out
+            for tag in (
+                "channel_doc_id",
+                "sha256",
+                "alice",
+                "source_url",
+                "prefill",
+                "handoff",
+            )
+        )

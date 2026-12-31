@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
-from test_supply_db import KEY, FakeKnowbase, FixtureWords, World
+from test_knowbase_supply_client import client
+from test_supply_db import (
+    KEY,
+    FakeKnowbase,
+    FixtureWords,
+    World,
+    material_no,
+    ready_kinds,
+)
 from test_supply_schedule_db import job_of
 
 from app.domain.supply.models import SupplyError
@@ -15,31 +24,17 @@ class PerCopyKnowbase(FakeKnowbase):
     def __init__(self, ready=None):
         super().__init__()
         self.ready = ready or {}
-        self.writes = []
 
     async def deliver_collected(self, **kw):
-        self.delivered.append(kw)
+        rows = await super().deliver_collected(**kw)
         return [
-            {
-                "subject": b["subject"],
-                "item_ref": b["item_ref"],
-                "material_id": b["subject"],
-                "version_no": 1,
-                "created": False,
-                "readings": sorted(self.ready.get(b["subject"], set())),
-                "renditions": [],
-            }
-            for b in kw["beneficiaries"]
+            row.model_copy(update={"material_id": row.subject, "created": False})
+            for row in rows
         ]
 
     async def processing_grant(self, order):
         assert order.material_id == order.owner and order.handoff
         return await super().processing_grant(order)
-
-    def holder(self, grant_id, kind):
-        [order] = [o for o in self.orders if str(o.operation) == grant_id]
-        assert kind == order.kind
-        return order.owner
 
     async def write_pages(self, grant_id, processor_version, pages):
         owner = self.holder(grant_id, "pages")
@@ -67,12 +62,12 @@ async def world(db, ready=None):
 
 async def test_ready_text_does_not_skip_missing_tables(db):
     w = await world(db, {"alice": {"text"}})
-    demand, items, _ = await w.submit()
+    demand, items, _ = await w.submit(readings=("original", "pages", "text", "table"))
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     _, got = await w.demands.get("knowbench", demand.id)
     assert got[0].status == "ready"
     assert w.knowbase.writes == [("alice", "pages"), ("alice", "table")]
-    assert "text" in got[0].receipt["readings"]
+    assert ready_kinds(got[0]) == ["original", "pages", "table", "text"]
 
 
 async def test_only_missing_readings_are_processed_and_each_copy_has_own_grant(db):
@@ -90,7 +85,7 @@ async def test_only_missing_readings_are_processed_and_each_copy_has_own_grant(d
     for demand in (a, b):
         _, got = await w.demands.get("knowbench", demand.id)
         assert got[0].status == "ready"
-        assert got[0].receipt["readings"] == ["original", "pages", "table"]
+        assert ready_kinds(got[0]) == ["original", "pages", "table"]
 
 
 async def test_original_only_needs_no_processing_or_grant(db):
@@ -98,8 +93,9 @@ async def test_original_only_needs_no_processing_or_grant(db):
     demand, items, _ = await w.submit(readings=("original",))
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     _, got = await w.demands.get("knowbench", demand.id)
-    assert got[0].status == "ready" and got[0].receipt["readings"] == ["original"]
-    assert not w.knowbase.writes and not w.knowbase.calls
+    assert got[0].status == "ready" and ready_kinds(got[0]) == ["original"]
+    assert not w.knowbase.writes
+    assert [kind for kind, _ in w.knowbase.calls] == ["collected"]
 
 
 async def test_receipt_for_another_owner_is_not_used(db):
@@ -107,14 +103,17 @@ async def test_receipt_for_another_owner_is_not_used(db):
     deliver = w.knowbase.deliver_collected
 
     async def wrong_owner(**kw):
-        return [{**row, "subject": "bob"} for row in await deliver(**kw)]
+        return [
+            row.model_copy(update={"subject": "bob"}) for row in await deliver(**kw)
+        ]
 
     w.knowbase.deliver_collected = wrong_owner
     demand, items, _ = await w.submit()
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     _, got = await w.demands.get("knowbench", demand.id)
     assert got[0].status == "failed" and got[0].reason == "unexpected_response"
-    assert not w.knowbase.writes and not w.knowbase.calls
+    assert not w.knowbase.writes
+    assert [kind for kind, _ in w.knowbase.calls] == ["collected"]
 
 
 async def test_authorization_revoked_after_pages_preserves_success_and_other_owner(db):
@@ -137,7 +136,7 @@ async def test_authorization_revoked_after_pages_preserves_success_and_other_own
     _, alice = await w.demands.get("knowbench", a.id)
     _, bob = await w.demands.get("knowbench", b.id)
     assert alice[0].status == "partial"
-    assert alice[0].receipt["readings"] == ["original", "pages"]
+    assert ready_kinds(alice[0]) == ["original", "pages"]
     assert bob[0].status == "ready"
     assert ("alice", "table") not in w.knowbase.writes
 
@@ -148,11 +147,20 @@ async def test_malformed_ready_list_cannot_produce_a_success_receipt(db, reading
     deliver = w.knowbase.deliver_collected
 
     async def malformed(**kw):
-        return [{**row, "readings": readings} for row in await deliver(**kw)]
+        rows = await deliver(**kw)
+        source, requests = client(
+            lambda req: httpx.Response(
+                201, json=[{**row.model_dump(), "readings": readings} for row in rows]
+            )
+        )
+        try:
+            return await source.deliver_collected(**kw)
+        finally:
+            assert len(requests) == 1
 
     w.knowbase.deliver_collected = malformed
     demand, items, _ = await w.submit()
-    # 上游错误可以进入有界重试，但不能交付一个成功回执。
+    # 旧读法清单不能替代独立的交接核对。
     await w.runner.run(await job_of(db, items[0].id))
     _, got = await w.demands.get("knowbench", demand.id)
     assert got[0].status != "ready" and not got[0].receipt
@@ -172,7 +180,7 @@ async def test_partial_processing_retry_preserves_success_and_does_not_rewrite_p
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     _, got = await w.demands.get("knowbench", first.id)
     assert got[0].status == "partial"
-    assert got[0].receipt["readings"] == ["original", "pages"]
+    assert ready_kinds(got[0]) == ["original", "pages"]
     w.runner.pdf_words = FixtureWords()
     second, items, _ = await w.submit(idem="idem-retry-readings")
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
@@ -192,7 +200,7 @@ async def test_private_pdf_text_does_not_rewrite_existing_pages(db):
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     _, got = await w.demands.get("knowbench", demand.id)
     assert got[0].status == "ready"
-    assert "text" in got[0].receipt["readings"]
+    assert ready_kinds(got[0]) == ["original", "text"]
     assert w.knowbase.writes == []  # already-ready pages were not overwritten
     assert any(kind == "text" for kind, _ in w.knowbase.calls)
 
@@ -205,7 +213,9 @@ async def test_public_pdf_existing_delivery_can_add_a_new_text_reading(db):
     original_deliver = w.knowbase.deliver_public
 
     async def same_version(**kw):
-        return {**await original_deliver(**kw), "material_id": "m-1", "created": False}
+        return (await original_deliver(**kw)).model_copy(
+            update={"material_id": material_no(1), "created": False}
+        )
 
     w.knowbase.deliver_public = same_version
     before = len(w.knowbase.calls)
@@ -215,7 +225,10 @@ async def test_public_pdf_existing_delivery_can_add_a_new_text_reading(db):
     )
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     _, got = await w.demands.get("knowbench", demand.id)
-    assert got[0].status == "ready" and "text" in got[0].receipt["readings"]
+    assert got[0].status == "ready" and ready_kinds(got[0]) == [
+        "original",
+        "text",
+    ]
     kinds = [kind for kind, _ in w.knowbase.calls[before:]]
     assert "text" in kinds and "pages" not in kinds and "facts" not in kinds
 
@@ -232,7 +245,7 @@ async def test_scanned_pdf_is_not_reported_as_ready_text(db):
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     _, got = await w.demands.get("knowbench", demand.id)
     assert got[0].status != "ready"
-    assert "text" not in got[0].receipt["readings"]
+    assert ready_kinds(got[0]) == ["original"]
     assert ("failed", "text") in w.knowbase.calls
 
 
@@ -244,7 +257,7 @@ async def test_one_copy_receipt_cannot_complete_two_demands_for_one_owner(db):
     deliver = w.knowbase.deliver_collected
 
     async def first_only(**kw):
-        return [r for r in await deliver(**kw) if r["item_ref"] == a[0].basis_ref]
+        return [r for r in await deliver(**kw) if r.item_ref == a[0].basis_ref]
 
     w.knowbase.deliver_collected = first_only
     assert await w.runner.run(await job_of(db, a[0].id)) == "done"
@@ -285,8 +298,8 @@ async def test_unobserved_delivery_only_checks_the_saved_operation(db, lost):
         await claim(order)
         raise TimeoutError()
 
-    async def lost_write(*args):
-        await post(*args)
+    async def lost_write(*args, **kwargs):
+        await post(*args, **kwargs)
         raise TimeoutError()
 
     if lost == "claim":
@@ -318,6 +331,7 @@ async def test_upgrade_preserves_jobs_and_downgrade_preserves_operation(db):
 
     path = ROOT / "alembic/versions/20261231_0032_supply_reading.py"
     spec = spec_from_file_location(path.stem, path)
+    assert spec and spec.loader
     migration = module_from_spec(spec)
     spec.loader.exec_module(migration)
 

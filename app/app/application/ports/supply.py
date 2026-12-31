@@ -8,7 +8,13 @@ from datetime import date, datetime
 from typing import Any, Protocol
 
 from app.domain.original_evidence import Origin
-from app.domain.processing_order import ProcessingOrder
+from app.domain.processing_order import (
+    CollectedOriginalRead,
+    HandoffItem,
+    HandoffResult,
+    ProcessingOrder,
+    PublicOriginalRead,
+)
 from app.domain.supply.catalog import ChannelEvent, Trial
 from app.domain.supply.models import (
     Channel,
@@ -95,10 +101,6 @@ class SupplyRepository(Protocol):
     ) -> tuple[ProcessingOrder, bool]: ...
 
     async def record_reading(self, order: ProcessingOrder, status: str) -> None: ...
-
-    async def prior_public_readings(
-        self, original_id: str, material_id: str, version_no: int
-    ) -> set[str] | None: ...
 
     async def delivered_original(
         self, channel_id: str, channel_doc_id: str, publication: dict[str, object]
@@ -200,6 +202,13 @@ class SupplyRepository(Protocol):
     async def cancel_items(self, demand_id: str, at: datetime, reason: str) -> int: ...
 
 
+@dataclass(frozen=True)
+class ReadingCheck:
+    owner: str
+    item: DemandItem
+    until: datetime
+
+
 class ScheduleRepository(Protocol):
     """调度（0045 第 3.3 节）：排作业、限速、预计时间用的队列数、加工作业。"""
 
@@ -221,6 +230,11 @@ class ScheduleRepository(Protocol):
     async def queue_ahead(self, tier: int) -> dict[str, int]: ...
 
     async def fetched_today(self, now: datetime) -> dict[str, int]: ...
+
+    async def reading_checks(self, now: datetime, limit: int) -> list[ReadingCheck]: ...
+    async def save_check(
+        self, check: ReadingCheck, at: datetime, status: str, receipt: dict[str, object]
+    ) -> bool: ...
 
     async def add_process_jobs(
         self, pending: list[ProcessingOrder], now: datetime
@@ -412,7 +426,7 @@ class Knowbase(Protocol):
         topics: tuple[str, ...],
         disclosed_on: str | None,
         source_url: str,
-    ) -> dict[str, Any]:
+    ) -> PublicOriginalRead:
         """交一份法定披露进公开原件层；描述是这一份的（细类、版本形态、事项，SDD 0049），
         按渠道给的，不带用户的预填。"""
         ...
@@ -429,7 +443,7 @@ class Knowbase(Protocol):
         source_url: str,
         beneficiaries: list[dict[str, object]],
         default_description: dict[str, object] | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[CollectedOriginalRead]:
         """交一份为用户采集的原件：每位受益人各得一份自己名下的资料。"""
         ...
 
@@ -448,6 +462,8 @@ class Knowbase(Protocol):
     async def pending_processing(self, limit: int) -> list[ProcessingOrder]: ...
 
     async def withdraw_processing(self, order: ProcessingOrder) -> None: ...
+
+    async def handoff_readings(self, item: HandoffItem) -> HandoffResult: ...
 
     async def processing_progress(self, order: ProcessingOrder) -> str: ...
 

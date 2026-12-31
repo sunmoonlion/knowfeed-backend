@@ -17,7 +17,7 @@
 - 作业结束时还有等它的需求项（跑的中途才挂上来的），作业放回队列再跑一次，不让它们停在
   「取数中」（独立审第 2 条，在记录那头同一个事务里核）。
 - 交付按交接号核对，每份资料按获准且仍缺失的读法逐项加工。每个操作号只领一次。
-  已领未明只查原结果，明确失败后新交接可单独请求缺项。原件与其他成功项独立交回。
+  已领未明只查原结果，明确失败后按授权补做。原件与其他成功项独立交回。
   解析在工作线程执行，实际写回前复核需求仍在。用完交还每一条授权。
 - 原件交 knowbase 拿到回执后再留 30 天，到期删内容（`retention.py`）；取到了没交付成的，
   从取到时起也只留 30 天（独立审第 13 条）。
@@ -43,35 +43,34 @@ from app.application.ports.supply import (
     ObjectStore,
     SupplyRepository,
 )
+from app.application.supply.fulfilment import assess, received, settle
 from app.application.supply.original_evidence import origin_for, verified_notice
 from app.application.supply.processing import (
     REPORT_SHAPES,
     PdfPages,
     PdfWords,
-    wanted_readings,
 )
 from app.application.supply.reading_result import prepare_result
 from app.application.supply.readings import (
     form_of,
 )
-from app.domain.original_evidence import Origin
 from app.domain.processing_order import (
     ProcessingOrder,
+    PublicOriginalRead,
     processing_rules,
 )
 from app.domain.supply.catalog import AUTO_PAUSE_AFTER, web_doc_id
 from app.domain.supply.models import (
     MAX_ATTEMPTS,
-    REASON_AWAITING_KNOWBASE,
     REASON_CHANNEL_DISABLED,
     REASON_CHANNEL_HAS_NONE,
     REASON_OFF_SITE,
-    REASON_READINGS_INCOMPLETE,
     REASON_RENDER_UNAVAILABLE,
     REASON_ROBOTS,
     REASON_SUBJECT_REQUIRED,
     REASON_UNEXPECTED_RESPONSE,
     REASON_URL_REJECTED,
+    UNVERIFIED_DELIVERY,
     Channel,
     Demand,
     DemandItem,
@@ -80,7 +79,6 @@ from app.domain.supply.models import (
     Job,
     Original,
     OriginalDelivery,
-    Reference,
     SupplyError,
     basis_of,
 )
@@ -243,7 +241,7 @@ class JobRunner:
             await self._finish(job, attempt, "failed", reason, "failed", token=token)
             return "failed"
         except SupplyError as exc:
-            if exc.code in {"original_review", "original_unknown", "original_changed"}:
+            if exc.code in UNVERIFIED_DELIVERY:
                 # Never switch sources, retry the request or debit another channel.
                 await self._end_job(job, "failed", exc.code)
                 await self._finish(
@@ -264,16 +262,8 @@ class JobRunner:
                     exc.code,
                     token=token,
                 )
-            if exc.code in (REASON_AWAITING_KNOWBASE, REASON_SUBJECT_REQUIRED):
-                # 为用户采集的路 knowbase 还没上：不交付（绝不改走公开原件层）；法定披露
-                # 没有主体：交不进公开原件层。都照实结束，不换渠道、不重试
-                await self._settle_waiting(
-                    job.id,
-                    "unsatisfiable"
-                    if exc.code == REASON_AWAITING_KNOWBASE
-                    else "failed",
-                    reason=exc.code,
-                )
+            if exc.code == REASON_SUBJECT_REQUIRED:
+                await self._settle_waiting(job.id, "failed", reason=exc.code)
                 await self._finish(
                     job, attempt, "failed", exc.code, "failed", token=token
                 )
@@ -535,21 +525,16 @@ class JobRunner:
         if not waiting:
             return "done"
         parts: dict[str, list[dict[str, object]]] = {i.id: [] for i, _ in waiting}
-        readings: set[str] | None = None
         for entry in chosen:
-            got, done = await self._deliver_one(
-                channel, plugin, entry, key, waiting, job=job
-            )
+            got = await self._deliver_one(channel, plugin, entry, key, waiting, job=job)
             for item_id, part in got.items():
                 parts.setdefault(item_id, []).append(part)
-            readings = done if readings is None else readings & done
-        await self._settle_delivered(waiting, readings or set(), parts)
+        await self._settle_delivered(waiting, parts)
         return "done"
 
     async def _settle_delivered(
         self,
         waiting: list[tuple[DemandItem, Demand]],
-        readings: set[str],
         parts: dict[str, list[dict[str, object]]],
         extra: dict[str, object] | None = None,
     ) -> None:
@@ -566,22 +551,7 @@ class JobRunner:
                     reason=REASON_UNEXPECTED_RESPONSE,
                 )
                 continue
-            receipt: dict[str, object] = {"materials": materials, **(extra or {})}
-            if len(materials) == 1:
-                receipt.update(materials[0])
-            item_readings = set(readings)
-            mat_readings = [
-                set(str(r) for r in available)
-                for m in materials
-                if isinstance(available := m.get("readings"), list)
-            ]
-            if mat_readings:
-                item_readings = set.intersection(*mat_readings)
-            status = wanted_readings(item.readings, item_readings)
-            reason = None if status == "ready" else REASON_READINGS_INCOMPLETE
-            if receipt.get("failed_links"):
-                status = "partial"
-                reason = "linked_files_incomplete"
+            status, reason, receipt = settle(item, materials, extra)
             await self.repo.settle_items(
                 [item.id],
                 status,
@@ -625,7 +595,7 @@ class JobRunner:
         )
         default_title = url if is_html else _url_title(final or url, disposition_name)
         entry = self._web_entry(channel, url, default_title, default_type)
-        got, readings = await self._deliver_content(
+        got = await self._deliver_content(
             channel, entry, content, media_type, None, waiting, job.id
         )
         parts = {item_id: [part] for item_id, part in got.items()}
@@ -661,7 +631,7 @@ class JobRunner:
                     else _url_title(final_link or link, link_name)
                 )
                 linked = self._web_entry(channel, link, link_title, _linked_type(kind))
-                more, _ = await self._deliver_content(
+                more = await self._deliver_content(
                     channel, linked, body, kind, None, waiting, job.id
                 )
                 for item_id, materials in parts.items():
@@ -675,7 +645,7 @@ class JobRunner:
         for item, demand in waiting:
             failures = failed_links[item.id]
             receipt = extra | {"failed_links": failures} if failures else extra
-            await self._settle_delivered([(item, demand)], readings, parts, receipt)
+            await self._settle_delivered([(item, demand)], parts, receipt)
         return "done"
 
     async def _deliver_one(
@@ -687,37 +657,25 @@ class JobRunner:
         waiting: list[tuple[DemandItem, Demand]],
         *,
         job: Job,
-    ) -> tuple[dict[str, dict[str, object]], set[str]]:
-        """取一份、留存、交 knowbase、加工；回（各项回执里的这一份，就绪的读法）。"""
+    ) -> dict[str, dict[str, object]]:
+        """按受益人和原交接核对这一份的读法。"""
         subject = key.subject if key else entry.subject
         notice = verified_notice(origin_for(job.id, channel, entry, subject), entry)
         if notice:
             earlier = await self.repo.delivered_original(
                 entry.channel_id, entry.channel_doc_id, notice
             )
-            if earlier is not None and all(
-                set(item.readings) <= (set(earlier[1].readings) | {"original"})
-                for item, _ in waiting
-            ):
+            if earlier is not None:
                 original, delivery = earlier
-                references = [
-                    Reference(d.owner, i.basis_ref, basis_of(d, i)) for i, d in waiting
-                ]
-                if references:
-                    await self.knowbase.add_references(
-                        delivery.knowbase_material_id,
-                        delivery.knowbase_version_no,
-                        references,
-                    )
-                done = set(delivery.readings) | {"original"}
-                part, done = self._receipt(
+                return await self._parts(
+                    job.id,
                     entry,
+                    key,
+                    waiting,
                     original,
-                    delivery.knowbase_material_id,
-                    delivery.knowbase_version_no,
-                    done,
+                    {item.id: delivery for item, _ in waiting},
+                    None,
                 )
-                return {i.id: part for i, _ in waiting}, done
         if channel.plugin == "wind-mcp":
             saved = await self.repo.retained_query_response(
                 channel.id, entry.channel_doc_id
@@ -760,27 +718,22 @@ class JobRunner:
         key: DescriptionKey | None,
         waiting: list[tuple[DemandItem, Demand]],
         job_id: str,
-    ) -> tuple[dict[str, dict[str, object]], set[str]]:
+    ) -> dict[str, dict[str, object]]:
         """按渠道审核定的「区」交 knowbase（0045 第 3.5 节、0043 第 2.1、2.4 节）：
         - 法定披露（`disclosure`）：进公开原件层，描述按渠道给的（目录的条目、渠道配置），
           给每条需求依据记引用；没有主体的交不进去，这一份照实失败；
         - 为用户采集（`collected`）：走 knowbase「为某用户采集」那条路，内容存一份，每位
-          受益人各得一份自己名下的资料，描述用他自己的预填；那条路没上之前不交付。
-        回（各项回执里的这一份，就绪的读法）。"""
+          受益人各得一份自己名下的资料，描述用他自己的预填。
+        逐项交回原件与获准读法。"""
         waiting = await self._provider_waiting(channel, waiting)
         if not waiting:
-            return {}, set()
+            return {}
         original = await self._keep(entry, content, media_type)
         origin = origin_for(
             job_id, channel, entry, key.subject if key else entry.subject
         )
         notice = verified_notice(origin, entry)
         name = _file_name(entry, media_type)
-        facts = (
-            key is not None
-            and entry.doc_type in FACT_DOC_TYPES
-            and entry.edition == "full"
-        )
         now = self.now()
         if channel.zone == "disclosure":
             periodic = key is not None and is_periodic(entry.doc_type)
@@ -804,192 +757,121 @@ class JobRunner:
                 else None,
                 source_url=entry.url,
             )
-            material_id = str(delivered["material_id"])
-            version_no = int(delivered["version_no"])
-            created = bool(delivered.get("created"))
-            done = {"original"}
-            recorded = (
-                None
-                if created
-                else await self.repo.prior_public_readings(
-                    original.id, material_id, version_no
-                )
-            )
-            done |= recorded or set()
-            requested = {reading for item, _ in waiting for reading in item.readings}
-            done |= await self._delivered_readings(
-                origin,
-                PUBLIC_OWNER,
-                material_id,
-                version_no,
-                requested - done,
-                content,
-                media_type,
-                key if facts else None,
-                entry,
-                job_id,
-                {i.id for i, _ in waiting},
-            )
-            references = [
-                Reference(d.owner, i.basis_ref, basis_of(d, i)) for i, d in waiting
-            ]
-            if references:
-                await self.knowbase.add_references(material_id, version_no, references)
-            await self.repo.mark_delivered(
-                original.id,
-                now,
-                now + RETENTION,
-                [
-                    OriginalDelivery(
-                        handoff=str(origin.handoff),
-                        publication=notice,
-                        id=self.new_id(),
-                        original_id=original.id,
-                        channel_id=entry.channel_id,
-                        channel_doc_id=entry.channel_doc_id,
-                        zone="disclosure",
-                        owner_subject=PUBLIC_OWNER,
-                        knowbase_material_id=material_id,
-                        knowbase_version_no=version_no,
-                        readings=tuple(sorted(done)),
-                        delivered_at=now,
-                    )
-                ],
-                restore=lambda key: self.objects.put(key, content, media_type),
-            )
-            part, done = self._receipt(entry, original, material_id, version_no, done)
-            return {i.id: part for i, _ in waiting}, done
 
-        answered = await self.knowbase.deliver_collected(
-            origin=origin,
-            channel=entry.channel_id,
-            channel_doc_id=entry.channel_doc_id,
-            name=name,
-            content=content,
-            license=channel.license,
-            source_url=entry.url,
-            beneficiaries=_beneficiaries(waiting),
-            default_description=_default_description(entry, key),
-        )
-        if not answered:
-            raise SupplyError(502, "unexpected_response", "no collected materials")
-        by_ref: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for receipt in answered:
-            owner, ref = receipt.get("subject"), receipt.get("item_ref")
-            if isinstance(owner, str) and isinstance(ref, str):
-                by_ref.setdefault((owner, ref), []).append(receipt)
-        materials: dict[str, dict[str, Any]] = {}
-        for item, demand in waiting:
-            matching = by_ref.get((demand.owner, item.basis_ref), [])
-            if len(matching) != 1:
-                continue
-            found = matching[0]
-            if (
-                isinstance(found.get("material_id"), str)
-                and found["material_id"]
-                and type(found.get("version_no")) is int
-                and found["version_no"] > 0
-            ):
-                materials[item.id] = found
-
-        # 私有资料各有内容版本与授权，不把一人的加工结果记到别人的副本。
-        copies: dict[tuple[str, str, int], set[str]] = {}
-        for item_id, receipt in materials.items():
-            copy = (receipt["subject"], receipt["material_id"], receipt["version_no"])
-            copies.setdefault(copy, set()).add(item_id)
-
-        copy_readings: dict[tuple[str, str, int], set[str]] = {}
-        deliveries: list[OriginalDelivery] = []
-        for copy, item_ids in copies.items():
-            aowner, amid, avno = copy
-            wanted = {
-                kind
-                for item, _ in waiting
-                if item.id in item_ids
-                for kind in item.readings
-            }
-            a = materials[next(iter(item_ids))]
-            given = a.get("readings")
-            if not isinstance(given, list) or not all(
-                isinstance(r, str)
-                and r in {"original", "text", "pages", "table", "index", "parse"}
-                for r in given
-            ):
-                raise SupplyError(
-                    502, "unexpected_response", "invalid collected readings"
-                )
-            ready = set(given)
-            ready.add("original")
-            if any(materials[i].get("readings") != given for i in item_ids):
-                raise SupplyError(
-                    502, "unexpected_response", "inconsistent copy readings"
-                )
-            ready |= await self._delivered_readings(
-                origin,
-                aowner,
-                amid,
-                avno,
-                wanted - ready,
-                content,
-                media_type,
-                key if facts else None,
-                entry,
-                job_id,
-                item_ids,
+        def saved(owner: str, receipt: PublicOriginalRead) -> OriginalDelivery:
+            return OriginalDelivery(
+                handoff=str(origin.handoff),
+                publication=notice,
+                id=self.new_id(),
+                original_id=original.id,
+                channel_id=entry.channel_id,
+                channel_doc_id=entry.channel_doc_id,
+                zone=channel.zone,
+                owner_subject=owner,
+                knowbase_material_id=receipt.material_id,
+                knowbase_version_no=receipt.version_no,
+                delivered_at=now,
             )
-            copy_readings[copy] = ready
-            deliveries.append(
-                OriginalDelivery(
-                    handoff=str(origin.handoff),
-                    publication=notice,
-                    id=self.new_id(),
-                    original_id=original.id,
-                    channel_id=entry.channel_id,
-                    channel_doc_id=entry.channel_doc_id,
-                    zone="collected",
-                    owner_subject=aowner,
-                    knowbase_material_id=amid,
-                    knowbase_version_no=avno,
-                    readings=tuple(sorted(ready)),
-                    delivered_at=now,
-                )
+
+        copies: dict[str, OriginalDelivery] = {}
+        if channel.zone == "disclosure":
+            accepted = saved(PUBLIC_OWNER, delivered)
+            copies = {item.id: accepted for item, _ in waiting}
+        else:
+            answered = await self.knowbase.deliver_collected(
+                origin=origin,
+                channel=entry.channel_id,
+                channel_doc_id=entry.channel_doc_id,
+                name=name,
+                content=content,
+                license=channel.license,
+                source_url=entry.url,
+                beneficiaries=_beneficiaries(waiting),
+                default_description=_default_description(entry, key),
             )
+            for item, demand in waiting:
+                matches = [
+                    r
+                    for r in answered
+                    if r.subject == demand.owner and r.item_ref == item.basis_ref
+                ]
+                if len(matches) != 1:
+                    continue
+                copies[item.id] = saved(demand.owner, matches[0])
+
         await self.repo.mark_delivered(
             original.id,
             now,
             now + RETENTION,
-            deliveries,
+            list({v.id: v for v in copies.values()}.values()),
             restore=lambda key: self.objects.put(key, content, media_type),
         )
-        parts: dict[str, dict[str, object]] = {}
-        all_done: set[str] | None = None
-        for item_id, found in materials.items():
-            mid = str(found["material_id"])
-            vno = int(found["version_no"])
-            item_done = copy_readings[found["subject"], mid, vno]
-            parts[item_id] = self._receipt(entry, original, mid, vno, item_done)[0]
-            all_done = item_done if all_done is None else all_done & item_done
-        return parts, all_done or {"original"}
+        return await self._parts(job_id, entry, key, waiting, original, copies, content)
 
-    @staticmethod
-    def _receipt(
+    async def _parts(
+        self,
+        job_id: str,
         entry: Entry,
+        key: DescriptionKey | None,
+        waiting: list[tuple[DemandItem, Demand]],
         original: Original,
-        material_id: str,
-        version_no: int,
-        done: set[str],
-    ) -> tuple[dict[str, object], set[str]]:
-        return (
-            {
-                "material_id": str(material_id),
-                "version_no": version_no,
-                "sha256": original.sha256,
-                "readings": sorted(done),
-                "channel_doc_id": entry.channel_doc_id,
-                "doc_type": entry.doc_type,
-            },
-            done,
-        )
+        copies: dict[str, OriginalDelivery],
+        content: bytes | None,
+    ) -> dict[str, dict[str, object]]:
+        """Use only the exact prior handoff. Reuse of bytes grants no other line."""
+        if not copies:
+            return {}
+        first = next(iter(copies.values()))
+        if not first.handoff:
+            raise SupplyError(409, "original_unknown", "missing original handoff")
+        if first.zone == "disclosure":
+            references = [(d.owner, i.basis_ref) for i, d in waiting]
+            await self.knowbase.add_references(
+                first.knowbase_material_id, first.knowbase_version_no, references
+            )
+        materials: dict[str, dict[str, object]] = {}
+        for item, demand in waiting:
+            delivery = copies.get(item.id)
+            if not delivery or not delivery.handoff:
+                continue
+            material: dict[str, object] = dict(
+                handoff=delivery.handoff,
+                material_id=delivery.knowbase_material_id,
+                version_no=delivery.knowbase_version_no,
+                sha256=original.sha256,
+                channel_doc_id=entry.channel_doc_id,
+                doc_type=entry.doc_type,
+            )
+            checks = await assess(self.knowbase, demand.owner, item, material)
+            missing = {
+                kind
+                for kind, value in checks.items()
+                if value.state == "missing"
+                and value.rule == processing_rules(original.media_type).get(kind)
+            }
+            if missing:
+                if content is None and original.purged_at is None:
+                    content = await self.objects.get(original.object_key)
+                if (
+                    content is not None
+                    and hashlib.sha256(content).hexdigest() != original.sha256
+                ):
+                    raise SupplyError(409, "original_changed", "check retained bytes")
+                await self._delivered_readings(
+                    delivery,
+                    missing,
+                    content,
+                    original.media_type,
+                    key
+                    if entry.doc_type in FACT_DOC_TYPES and entry.edition == "full"
+                    else None,
+                    entry,
+                    job_id,
+                    item.id,
+                )
+                checks = await assess(self.knowbase, demand.owner, item, material)
+            materials[item.id] = received(material, checks)
+        return materials
 
     async def _release(self, grant: str) -> None:
         """加工授权用完交还（凭授权读的关系没配时交还不了，授权 3 天后自己过期）。"""
@@ -1004,37 +886,35 @@ class JobRunner:
 
     async def _delivered_readings(
         self,
-        origin: Origin,
-        owner: str,
-        material_id: str,
-        version_no: int,
+        delivery: OriginalDelivery,
         missing: set[str],
-        content: bytes,
+        content: bytes | None,
         media: str,
         key: DescriptionKey | None,
         entry: Entry,
         job_id: str,
-        item_ids: set[str],
-    ) -> set[str]:
+        item_id: str,
+    ) -> None:
         """Reserve only requested, live readings from this delivery."""
 
         async def needed(reading: str) -> bool:
             return any(
-                i.id in item_ids and reading in i.readings
+                i.id == item_id and reading in i.readings
                 for i, _ in await self.repo.waiting_items(job_id)
             )
 
-        ready = set()
+        if not delivery.handoff or (content is None and not self.reader):
+            return
         for kind, rule in processing_rules(media).items():
             if kind not in missing or not await needed(kind):
                 continue
             order, first = await self.repo.reserve_reading(
                 ProcessingOrder(
-                    owner=owner,
-                    material_id=material_id,
-                    version_no=version_no,
+                    owner=delivery.owner_subject,
+                    material_id=delivery.knowbase_material_id,
+                    version_no=delivery.knowbase_version_no,
                     operation=uuid.uuid4(),
-                    handoff=origin.handoff,
+                    handoff=uuid.UUID(delivery.handoff),
                     kind=kind,
                     rule=rule,
                 )
@@ -1044,9 +924,6 @@ class JobRunner:
             status = await self._progress(order)
             if status in ("ready", "failed", "withdrawn"):
                 await self.repo.record_reading(order, status)
-            if status == "ready" and order.rule == rule:
-                ready.add(kind)
-        return ready
 
     async def _execute_reading(
         self,

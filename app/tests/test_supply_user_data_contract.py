@@ -17,9 +17,8 @@ from statement_support import mapped
 
 from app.application.supply.processing import StatementFacts, _one
 from app.domain.original_evidence import Origin
-from app.domain.processing_order import FACTS_VERSION
+from app.domain.processing_order import FACTS_VERSION, HandoffItem
 from app.domain.securities.report_statements import ExtractedRow, ExtractedStatement
-from app.domain.supply.models import Reference
 from app.infrastructure.external.knowbase_supply import HttpKnowbase
 
 PARENT = Path(__file__).resolve().parents[3]
@@ -66,27 +65,51 @@ class Token:
         return "synthetic-contract-token"
 
 
-async def test_collected_receipt_keeps_partial_readings_and_version_references():
+async def test_collected_receipt_and_pinned_readings_are_checked_separately():
     receipt = {
         "subject": "alice",
         "item_ref": "confirmed:item-1",
         "material_id": "material-1",
         "version_no": 2,
         "created": False,
-        "readings": ["text"],
-        "renditions": [
-            {
-                "kind": "text",
-                "rendition_no": 3,
-                "sha256": "a" * 64,
-                "processor": "knowfeed",
-                "processor_version": "text-1",
-            }
-        ],
+        "sha256": hashlib.sha256(b"synthetic evidence").hexdigest(),
     }
+    item = HandoffItem(
+        handoff=UUID(int=1),
+        subject="alice",
+        item_ref="confirmed:item-1",
+        material_id="material-1",
+        version_no=2,
+        sha256=receipt["sha256"],
+        kinds=("text", "table"),
+    )
+    reply = {
+        "request": item.digest(),
+        "readings": {
+            "text": dict(
+                state="ready",
+                operation=str(UUID(int=2)),
+                rule="text-1",
+                rendition_no=3,
+                sha256="a" * 64,
+            ),
+            "table": dict(state="review", reason="mapping"),
+        },
+    }
+    validator("HandoffItem").validate(item.model_dump(mode="json"))
+    validator("HandoffResult").validate(reply)
     validator("CollectedOriginalRead").validate(receipt)
 
     async def receive(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path.endswith(
+                "/processing/handoffs/" + str(item.handoff)
+            )
+            assert (
+                HandoffItem.model_validate_json(request.headers["X-SunMoon-Item"])
+                == item
+            )
+            return httpx.Response(200, json=reply)
         assert request.url.path.endswith("/service/collected-originals")
         assert Origin.model_validate_json(
             request.headers["X-SunMoon-Origin"]
@@ -109,7 +132,10 @@ async def test_collected_receipt_keeps_partial_readings_and_version_references()
         source_url="https://example.org/sample",
         beneficiaries=[{"subject": "alice", "item_ref": "confirmed:item-1"}],
     )
-    assert got == [receipt]
+    assert [row.model_dump() for row in got] == [receipt]
+    status = await client.handoff_readings(item)
+    assert status.readings["text"].rendition_no == 3
+    assert status.readings["table"].state == "review"
 
 
 async def test_empty_pdf_labels_do_not_reject_valid_facts_or_shift_provenance():
@@ -188,9 +214,7 @@ async def test_public_reference_body_conforms_without_losing_demand_identity():
         5.0,
         transport=httpx.MockTransport(receive),
     )
-    reference = Reference(
-        "alice", "demand:demand-1:c1", {"confirmation_id": "confirmed", "item_id": "c1"}
-    )
+    reference = ("alice", "demand:demand-1:c1")
     assert await client.add_references("material", 1, [reference]) == 1
     assert received == [
         {
@@ -198,7 +222,6 @@ async def test_public_reference_body_conforms_without_losing_demand_identity():
             "references": [{"subject": "alice", "ref": "demand:demand-1:c1"}],
         }
     ]
-    assert reference.basis == {"confirmation_id": "confirmed", "item_id": "c1"}
 
 
 @pytest.mark.parametrize(

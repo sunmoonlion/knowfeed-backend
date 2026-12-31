@@ -8,9 +8,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.dto.supply_delivery import Source
-from app.application.dto.supply_result import NoticeHealth, SupplyResult
+from app.application.dto.supply_result import NoticeHealth, SupplyLine, SupplyResult
 from app.application.errors.exceptions import NotFoundError
-from app.domain.supply.models import summarize
+from app.application.supply.fulfilment import visible_materials
+from app.domain.supply.models import UNVERIFIED_DELIVERY, summarize
 from app.infrastructure.messaging.durable_tasks import enqueue_task
 
 TOPIC = "knowfeed.supply.notice.v1"
@@ -147,6 +148,35 @@ async def health(db: AsyncSession, owner: str | None) -> NoticeHealth:
     return NoticeHealth.model_validate(row)
 
 
+def _line(row: dict[str, object]) -> SupplyLine:
+    """Project only the owner's fulfillment record, never the supplier payload."""
+    receipt = row["receipt"]
+    if not isinstance(receipt, dict):
+        raise ValueError("Invalid receipt")
+    issue = None
+    if row["reason"] in ("original_review", "original_changed"):
+        issue = "returned"
+    elif row["reason"] in UNVERIFIED_DELIVERY:
+        issue = "unverified"
+    elif receipt.get("failed_links"):
+        issue = "incomplete"
+    materials = visible_materials(receipt)
+    parts = receipt.get("materials")
+    if (not materials and row["status"] in ("ready", "partial")) or (
+        isinstance(parts, list) and len(materials) != len(parts)
+    ):
+        issue = "unverified"
+    return SupplyLine.model_validate(
+        dict(
+            item=row["item"],
+            status=row["status"],
+            issue=issue,
+            requested=row["requested"],
+            materials=materials,
+        )
+    )
+
+
 async def result(db: AsyncSession, owner: str | None, event: UUID) -> SupplyResult:
     row = (
         await db.execute(
@@ -154,8 +184,11 @@ async def result(db: AsyncSession, owner: str | None, event: UUID) -> SupplyResu
         SELECT n.event,n.source,n.subject,n.version,n.edition,n.window_id,
                n.state,w.finished_at,w.found,w.over_cap,s.revision,s.status,
                d.id AS demand,
-               ARRAY(SELECT status FROM supply_demand_item WHERE demand_id=d.id)
-                  AS statuses
+               (SELECT jsonb_agg(jsonb_build_object(
+                    'item',id,'status',status,'reason',reason,
+                    'requested',readings,'receipt',receipt)
+                    ORDER BY created_at,confirmation_item,id)
+                FROM supply_demand_item WHERE demand_id=d.id) AS items
           FROM supply_notice n LEFT JOIN supply_subscription_round w
             ON w.id=n.window_id AND w.subscription_id=n.subject
               AND w.edition IS NOT DISTINCT FROM n.edition
@@ -171,8 +204,9 @@ async def result(db: AsyncSession, owner: str | None, event: UUID) -> SupplyResu
             dict(owner=owner, event=event),
         )
     ).one_or_none()
-    if not row or (row.demand and not row.statuses):
+    if not row or (row.demand and not row.items):
         raise NotFoundError()
+    lines = [_line(line) for line in row.items or []]
     state = row.status
     if state and row.edition and row.edition != row.revision:
         state = "changed"
@@ -191,8 +225,7 @@ async def result(db: AsyncSession, owner: str | None, event: UUID) -> SupplyResu
             found=row.found or 0,
             limited=row.over_cap or 0,
             demand=row.demand,
-            status=summarize(row.statuses) if row.statuses else None,
-            total=len(row.statuses),
-            ready=row.statuses.count("ready"),
+            status=summarize([line.status for line in lines]) if lines else None,
+            lines=lines,
         )
     )

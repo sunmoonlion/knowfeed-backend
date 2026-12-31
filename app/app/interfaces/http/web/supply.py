@@ -24,6 +24,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from app.application.errors.exceptions import AppException
 from app.application.supply.demands import DemandService
 from app.application.supply.directory import MAX_RESULTS, SecurityDirectory
+from app.application.supply.fulfilment import visible_receipt
 from app.application.supply.matching import PreMatch
 from app.application.supply.mine import MyDemands
 from app.application.supply.searches import SearchService
@@ -245,6 +246,8 @@ class ItemRead(BaseModel):
     reason: str | None
     receipt: dict[str, object]
     retry_of: str | None
+    awaiting: bool
+    retryable: bool
     updated_at: datetime
 
 
@@ -277,8 +280,10 @@ def _item(i: DemandItem) -> ItemRead:
         readings=list(i.readings),
         status=i.status,
         reason=i.reason,
-        receipt=i.receipt,
+        receipt=visible_receipt(i.receipt),
         retry_of=i.retry_of,
+        awaiting=i.awaiting,
+        retryable=i.retryable,
         updated_at=i.updated_at,
     )
 

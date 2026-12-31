@@ -11,7 +11,15 @@ import pytest
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 from test_supply_catalog_db import REG
-from test_supply_db import KEY, PDF, Entry, refused
+from test_supply_db import (
+    KEY,
+    PDF,
+    Entry,
+    material_no,
+    only_material,
+    ready_kinds,
+    refused,
+)
 from test_supply_schedule_db import job_of
 from test_supply_subscriptions_db import Subs
 from test_supply_web_db import PAGE, WebWorld, html
@@ -19,7 +27,7 @@ from test_supply_web_db import PAGE, WebWorld, html
 from app.application.ports.supply import Page
 from app.application.supply.mine import MyDemands
 from app.domain.supply.catalog import Registration
-from app.domain.supply.models import DemandItemIn, DescriptionKey, SupplyError
+from app.domain.supply.models import DemandItemIn, DescriptionKey, SupplyError, basis_of
 from app.infrastructure.external.knowbase_supply import HttpKnowbase
 from app.infrastructure.repositories.supply import SqlSupplyRepository
 
@@ -54,7 +62,7 @@ async def test_item_1_3_12_original_delivery_is_isolated_by_zone_and_carries_bas
     )
     w.catalogs["cninfo"].entries = [notice]
 
-    # 先将 cninfo 设为 collected 区交付一次：产生 alice 的私有资料 m-1-1
+    # 先将 cninfo 设为 collected 区交付一次：产生 alice 的第一份私有资料
     await sql(db, "UPDATE supply_channel SET zone = 'collected' WHERE id = 'cninfo'")
     w.confirm("conf-a", "alice", notice_key)
     d_a, items_a, _ = await w.demands.submit(
@@ -101,17 +109,21 @@ async def test_item_1_3_12_original_delivery_is_isolated_by_zone_and_carries_bas
     assert await w.runner.run(await job_of(db, items_b[0].id)) == "done"
     _, got_a = await w.demands.get("knowbench", d_a.id)
     _, got_b = await w.demands.get("knowbench", d_b.id)
-    assert got_a[0].receipt["material_id"] == "m-1-1"
-    assert got_b[0].receipt["material_id"] != got_a[0].receipt["material_id"]
+    assert only_material(got_a[0].receipt)["material_id"] == material_no(1, 1)
+    assert (
+        only_material(got_b[0].receipt)["material_id"]
+        != only_material(got_a[0].receipt)["material_id"]
+    )
     # 同一字节内容在 supply_original 只存一行，但 supply_original_delivery 分记两行
     assert await sql(db, "SELECT count(*) FROM supply_original") == 1
     assert await sql(db, "SELECT count(*) FROM supply_original_delivery") == 2
     refs = [c[1] for c in w.knowbase.calls if c[0] == "references"][-1]
-    assert refs[0].basis == {"confirmation_id": "conf-b", "item_id": "c1"}
+    assert refs == [("bob", got_b[0].basis_ref)]
+    assert basis_of(d_b, got_b[0]) == {"confirmation_id": "conf-b", "item_id": "c1"}
 
 
 async def test_public_reference_keeps_demand_ref_without_collected_only_basis():
-    from app.domain.supply.models import Demand, DemandItem, Reference, basis_of
+    from app.domain.supply.models import Demand, DemandItem
 
     captured: list[dict] = []
 
@@ -156,7 +168,7 @@ async def test_public_reference_keeps_demand_ref_without_collected_only_basis():
     )
     basis = basis_of(sub_demand, sub_item)
     assert basis == {"subscription_id": "sub-123", "revision": 2}
-    await kb.add_references("mat-1", 1, [Reference("alice", sub_item.basis_ref, basis)])
+    await kb.add_references("mat-1", 1, [("alice", sub_item.basis_ref)])
     assert captured[0]["references"] == [
         {
             "subject": "alice",
@@ -187,15 +199,15 @@ async def test_item_2_and_11_collected_grant_fallback_and_missing_beneficiary_fa
 
     async def partial_collected(**kw):
         ans = await orig_deliver(**kw)
-        return [a for a in ans if a["subject"] != "carol"]
+        return [a for a in ans if a.subject != "carol"]
 
     async def grant_refuse_alice(order):
         if order.owner == "alice":
             raise SupplyError(422, "material_withdrawn", "alice withdrew")
         return await orig_grant(order)
 
-    w.knowbase.deliver_collected = partial_collected  # type: ignore[method-assign]
-    w.knowbase.processing_grant = grant_refuse_alice  # type: ignore[method-assign]
+    w.knowbase.deliver_collected = partial_collected
+    w.knowbase.processing_grant = grant_refuse_alice
 
     assert await w.runner.run(job) == "done"
     # bob 的授权只完成 bob 自己的加工，不能替 alice 的私有版本标齐。
@@ -204,7 +216,7 @@ async def test_item_2_and_11_collected_grant_fallback_and_missing_beneficiary_fa
     _, got_b = await w.demands.get("knowbench", d_bob.id)
     _, got_c = await w.demands.get("knowbench", d_carol.id)
     assert got_a[0].status == "partial" and got_b[0].status == "ready"
-    assert got_a[0].receipt["readings"] == ["original"]
+    assert ready_kinds(got_a[0]) == ["original"]
     # carol 因回包缺失标为 failed:unexpected_response，绝不标成空回执 ready
     assert (got_c[0].status, got_c[0].reason, got_c[0].receipt) == (
         "failed",
@@ -596,7 +608,7 @@ async def test_item_15_16_19_timeout_cancel_direct_pdf_url_and_internal_validati
     )
     assert await w.runner.run(await job_of(db, pdf_items[0].id)) == "done"
     _, got_pdf = await w.demands.get("knowbench", d_pdf.id)
-    assert got_pdf[0].receipt["doc_type"] == "other_text"
+    assert only_material(got_pdf[0].receipt)["doc_type"] == "other_text"
     delivered_pdf = w.knowbase.delivered[-1]
     assert delivered_pdf["default_description"]["title"] == "2025统计公报.pdf"
     assert delivered_pdf["default_description"]["doc_type"] == "other_text"

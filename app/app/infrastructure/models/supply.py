@@ -195,6 +195,7 @@ class SupplyDemandItem(Base):
     job_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     reason: Mapped[str | None] = mapped_column(String(200))
     receipt: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    reading_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # 0021 起：试过、取不到的渠道（换下一个时跳过，0045 第四节）
     tried_channels: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     # 0022 起：给网址的那一项（网址、连不连它直接链到的文件、预填的描述）、再试一次挂在
@@ -214,6 +215,12 @@ class SupplyDemandItem(Base):
     )
 
     __table_args__ = (
+        Index(
+            "ix_supply_reading_check",
+            "reading_check_at",
+            "id",
+            postgresql_where=text("reading_check_at IS NOT NULL"),
+        ),
         Index("ix_supply_demand_item_job", "job_id", "status"),
         Index("ix_supply_demand_item_channel_open", "channel_id", "status"),
     )
@@ -362,9 +369,6 @@ class SupplyOriginalDelivery(Base):
     owner_subject: Mapped[str] = mapped_column(String(255), nullable=False)
     knowbase_material_id: Mapped[str] = mapped_column(String(64), nullable=False)
     knowbase_version_no: Mapped[int] = mapped_column(Integer, nullable=False)
-    readings: Mapped[list] = mapped_column(
-        JSONB, nullable=False, server_default=text("'[\"original\"]'::jsonb")
-    )
     delivered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )

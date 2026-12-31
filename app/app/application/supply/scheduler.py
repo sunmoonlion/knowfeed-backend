@@ -9,8 +9,7 @@
   （生产出站是家庭宽带，所有渠道挤同一个地址）；每取回一份算一份，按渠道的日上限。等
   半分钟以内就能问的原地等；更久的（日上限用完）抛 `ChannelDeferred`，作业放回队列。
   这取代了旧通用采集「按来源准入锁、不等就拒」的做法（0045 第 3.3 节）。
-- `ProcessingIntake.pull`：领 knowbase 的待加工清单（关系 `user-data-supply`），每一版建一个
-  加工作业（第 ④ 档，采集讨论记录第 8 条第 4 小条）。
+- `ProcessingIntake.pull` 按资料版、读法、规则和原号建加工任务。部分交付只查原交接。
 """
 
 from __future__ import annotations
@@ -20,7 +19,8 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
-from app.application.ports.supply import Knowbase, ScheduleRepository
+from app.application.ports.supply import Knowbase, ReadingCheck, ScheduleRepository
+from app.application.supply.fulfilment import assess, received, settle
 from app.domain.supply.models import Channel
 from app.domain.supply.schedule import (
     INLINE_WAIT_SECONDS,
@@ -116,10 +116,27 @@ class ProcessingIntake:
         self.repo = repo
         self.now = clock
 
+    async def _check(self, check: ReadingCheck) -> None:
+        item = check.item
+        parts = item.receipt.get("materials")
+        if not isinstance(parts, list) or not parts:
+            return
+        verified = []
+        for part in parts:
+            if not isinstance(part, dict) or not part.get("handoff"):
+                return
+            evidence = await assess(self.knowbase, check.owner, item, part)
+            verified.append(received(part, evidence))
+        status, _, receipt = settle(item, verified, item.receipt)
+        if receipt != item.receipt:
+            await self.repo.save_check(check, self.now(), status, receipt)
+
     async def pull(self) -> int:
         """领一批待加工的，建加工作业；回新建了几个。"""
         pending = await self.knowbase.pending_processing(PENDING_BATCH)
         made = await self.repo.add_process_jobs(pending, self.now())
         if made:
             log.info("supply_processing_pulled pending=%s made=%s", len(pending), made)
+        due = await self.repo.reading_checks(self.now(), 8)
+        await asyncio.gather(*(self._check(check) for check in due))
         return made

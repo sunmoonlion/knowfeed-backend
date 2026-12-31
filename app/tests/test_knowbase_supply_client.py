@@ -115,7 +115,7 @@ async def test_requests_follow_the_knowbase_endpoints():
         disclosed_on="2026-04-25",
         source_url="http://static.cninfo.com.cn/x.PDF",
     )
-    assert made["created"] is True
+    assert made.created is True
     deliver = seen[0]
     assert (
         Origin.model_validate_json(deliver.headers["X-SunMoon-Origin"]).kind
@@ -162,10 +162,24 @@ async def test_requests_follow_the_knowbase_endpoints():
     assert "period_end" not in announced.url.params
     assert deliver.headers["Authorization"] == "Bearer service-token"
 
-    assert await kb.add_references("m-1", 1, [("alice", "demand:d:c1")]) == 2
+    assert (
+        await kb.add_references(
+            "m-1",
+            1,
+            [
+                ("alice", "demand:d:c1"),
+                ("bob", "demand:d:c2"),
+                ("alice", "demand:d:c1"),
+            ],
+        )
+        == 2
+    )
     assert json.loads(seen[1].content) == {
         "version_no": 1,
-        "references": [{"subject": "alice", "ref": "demand:d:c1"}],
+        "references": [
+            {"subject": "alice", "ref": "demand:d:c1"},
+            {"subject": "bob", "ref": "demand:d:c2"},
+        ],
     }
     assert await kb.processing_grant(offer()) == "g-1"
     assert json.loads(seen[2].content) == offer().model_dump(mode="json")
@@ -234,7 +248,7 @@ async def test_processing_uploads_pending_list_grant_text_and_reading_by_grant()
         version_no=2,
         kind="text",
         rule="text-1",
-        operation="25b57874-24dd-464e-ba41-5df8812d1034",
+        operation=UUID("25b57874-24dd-464e-ba41-5df8812d1034"),
     )
     kb, seen = client(handler)
     assert await kb.pending_processing(50) == [order]
@@ -337,6 +351,7 @@ async def test_unknown_receipt_cannot_be_resubmitted(outcome):
         sample = dict(
             subject="alice",
             item_ref="line-1",
+            sha256=hashlib.sha256(b"a,b").hexdigest(),
             material_id="m1",
             version_no=1,
             created=True,

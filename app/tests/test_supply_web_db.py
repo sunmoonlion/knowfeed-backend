@@ -16,6 +16,8 @@ from test_supply_db import (
     FakeCatalog,
     FakeKnowbase,
     World,
+    only_material,
+    ready_kinds,
     refused,
     upload_order,
 )
@@ -40,20 +42,15 @@ class StableKnowbase(FakeKnowbase):
     def __init__(self) -> None:
         super().__init__()
         self.materials: dict[tuple[str, str], str] = {}
-        self.subscriptions: dict[tuple[str, int], dict] = {}
 
     async def deliver_public(self, **kw):
-        if self.fail_deliver:
-            raise self.fail_deliver
-        self.calls.append(("deliver", kw["channel_doc_id"]))
-        self.delivered.append(kw)
+        row = await super().deliver_public(**kw)
         key = (kw["channel"], kw["channel_doc_id"])
         created = key not in self.materials
         self.materials.setdefault(key, f"m-{len(self.materials) + 1}")
-        return {"material_id": self.materials[key], "version_no": 1, "created": created}
-
-    async def check_subscription(self, subscription_id, revision, subject):
-        return self.subscriptions.get((subscription_id, revision))
+        return row.model_copy(
+            update={"material_id": self.materials[key], "created": created}
+        )
 
 
 class FakeSiteHttp:
@@ -177,7 +174,7 @@ async def test_a_url_on_a_new_site_waits_for_review_then_is_fetched(db):
     assert await job_of(db, other[0].id) == job
     assert await w.runner.run(job) == "done"
     _, items = await w.demands.get("knowbench", demand.id)
-    assert (items[0].status, items[0].receipt["readings"]) == (
+    assert (items[0].status, ready_kinds(items[0])) == (
         "ready",
         ["original", "text"],
     )
@@ -197,7 +194,10 @@ async def test_a_url_on_a_new_site_waits_for_review_then_is_fetched(db):
     }
     # 各人拿到的是自己名下那一份；不记公开原件层的引用
     _, bobs = await w.demands.get("knowbench", other[0].demand_id)
-    assert items[0].receipt["material_id"] != bobs[0].receipt["material_id"]
+    assert (
+        only_material(items[0].receipt)["material_id"]
+        != only_material(bobs[0].receipt)["material_id"]
+    )
     assert not any(c[0] == "references" for c in w.knowbase.calls)
     # 同一内容只取一次，各私有版本分别凭本人的授权加工。
     assert ("grant", "alice") in w.knowbase.calls
@@ -222,7 +222,9 @@ async def test_follow_links_takes_at_most_twenty_files_and_reports_the_rest(db):
     _, items = await w.demands.get("knowbench", demand.id)
     receipt = items[0].receipt
     assert receipt["not_taken"] == 2
-    assert len(receipt["materials"]) == 20  # 这一页 + 19 份（20 份里一份没取到）
+    assert (
+        isinstance(receipt["materials"], list) and len(receipt["materials"]) == 20
+    )  # 这一页 + 19 份（20 份里一份没取到）
     assert receipt["failed_links"] == [
         {"url": "https://www.stats.gov.cn/files/3.pdf", "reason": "page_not_found"}
     ]
@@ -318,11 +320,7 @@ async def test_review_1_a_redelivered_version_reports_what_was_really_done(db):
     w = WebWorld(db)
     _, items = await submit(w, "alice", KEY)
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
-    # 当时抽表照实失败了（记下来的只有原件与按页文字）
-    await sql(
-        db,
-        """UPDATE supply_original_delivery SET readings = '["original", "pages"]'""",
-    )
+    w.knowbase.ready["m-1"] = {"pages"}
     working_words = w.runner.pdf_words
 
     class UnreadableWords:
@@ -351,8 +349,7 @@ async def test_review_1_a_redelivered_version_reports_what_was_really_done(db):
         sum(1 for c in w.knowbase.calls if c[0] == "grant") == grants + 1
     )  # 尝试补加工，但表仍失败
     w.runner.pdf_words = working_words
-    # 原件记录里没记读法，原件需求也不能触发额外加工。
-    await sql(db, "UPDATE supply_original_delivery SET readings = '[]'")
+    w.knowbase.ready.clear()
     _, again = await submit(w, "carol", KEY, n=3)
     assert await w.runner.run(await job_of(db, again[0].id)) == "done"
     assert sum(1 for c in w.knowbase.calls if c[0] == "grant") == grants + 1
@@ -648,12 +645,20 @@ async def test_a_missing_link_receipt_only_marks_its_beneficiary_partial(db):
 
     async def filtered(**kw):
         rows = await deliver(**kw)
-        return [r for r in rows if kw["source_url"] != link or r["subject"] != "bob"]
+        return [r for r in rows if kw["source_url"] != link or r.subject != "bob"]
 
     w.knowbase.deliver_collected = filtered
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     a = (await w.demands.get("knowbench", alice.id))[1][0]
     b = (await w.demands.get("knowbench", bob.id))[1][0]
-    assert a.status == "ready" and len(a.receipt["materials"]) == 2
-    assert b.status == "partial" and len(b.receipt["materials"]) == 1
+    assert (
+        a.status == "ready"
+        and isinstance(a.receipt["materials"], list)
+        and len(a.receipt["materials"]) == 2
+    )
+    assert (
+        b.status == "partial"
+        and isinstance(b.receipt["materials"], list)
+        and len(b.receipt["materials"]) == 1
+    )
     assert b.receipt["failed_links"] == [{"url": link, "reason": "unexpected_response"}]
