@@ -16,13 +16,9 @@
   连续失败（到次数自动暂停）；4xx 是「这一条没有」，不计。
 - 作业结束时还有等它的需求项（跑的中途才挂上来的），作业放回队列再跑一次，不让它们停在
   「取数中」（独立审第 2 条，在记录那头同一个事务里核）。
-- 交付可安全重试：knowbase 按渠道编号与内容摘要认同一份，引用按需求依据只记一条；
-  披露时间窗里以前交过的那一份不再重取，只给新来的需求记引用。knowbase 说「这一版以前交过」
-  时，读法以那次实际做成的（原件记录里记的）为准，没有记录就重新领授权加工（独立审第 1 条）。
-- 加工没成功原件照样交付，需求项照实写（只要原件的不因加工失败降级）。读法按内容定：
-  PDF 按页文字，定期报告全文再抽三张合并报表；网页、文本、Markdown 写正文（`readings.py`）。
-  这几样都是吃 CPU 的同步活，放到线程里跑，不堵事件循环（独立审第 5 条）。加工授权用完就交还
-  （独立审第 11 条）。
+- 交付按交接号核对，每份资料按获准且仍缺失的读法逐项加工。每个操作号只领一次。
+  已领未明只查原结果，明确失败后新交接可单独请求缺项。原件与其他成功项独立交回。
+  解析在工作线程执行，实际写回前复核需求仍在。用完交还每一条授权。
 - 原件交 knowbase 拿到回执后再留 30 天，到期删内容（`retention.py`）；取到了没交付成的，
   从取到时起也只留 30 天（独立审第 13 条）。
 - 渠道（0045 第 3.1 节）：渠道暂停、改了登记等重新审核时作业不跑、等着；停用或审不过的，
@@ -36,7 +32,7 @@ import hashlib
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from urllib.parse import unquote, urlsplit
 
@@ -52,21 +48,14 @@ from app.application.supply.processing import (
     REPORT_SHAPES,
     PdfPages,
     PdfWords,
-    pages_reading,
-    report_statements,
     wanted_readings,
 )
+from app.application.supply.reading_result import prepare_result
 from app.application.supply.readings import (
     form_of,
-    pdf_text_reading,
-    recognize_periodic,
-    text_reading,
 )
+from app.domain.original_evidence import Origin
 from app.domain.processing_order import (
-    FACTS_VERSION,
-    PAGES_VERSION,
-    PDF_TEXT_VERSION,
-    TEXT_VERSION,
     ProcessingOrder,
     processing_rules,
 )
@@ -828,41 +817,19 @@ class JobRunner:
             )
             done |= recorded or set()
             requested = {reading for item, _ in waiting for reading in item.readings}
-            missing = requested - done
-            if created or recorded is None or missing:
-                grant = await self.knowbase.processing_grant(
-                    material_id, version_no, owner=PUBLIC_OWNER
-                )
-                try:
-                    done |= await self._process(
-                        grant,
-                        material_id,
-                        content,
-                        media_type,
-                        key if facts else None,
-                        title=entry.title,
-                        published_on=entry.disclosed_on,
-                        needed=None if created or recorded is None else missing,
-                    )
-                    # 默认 PDF 加工保持 pages/table；明确需要正文时才补 text。
-                    if (
-                        (created or recorded is None)
-                        and "text" in requested
-                        and "text" not in done
-                        and form_of(media_type) == "pdf"
-                    ):
-                        done |= await self._process(
-                            grant,
-                            material_id,
-                            content,
-                            media_type,
-                            None,
-                            needed={"text"},
-                            title=entry.title,
-                            published_on=entry.disclosed_on,
-                        )
-                finally:
-                    await self._release(grant)
+            done |= await self._delivered_readings(
+                origin,
+                PUBLIC_OWNER,
+                material_id,
+                version_no,
+                requested - done,
+                content,
+                media_type,
+                key if facts else None,
+                entry,
+                job_id,
+                {i.id for i, _ in waiting},
+            )
             references = [
                 Reference(d.owner, i.basis_ref, basis_of(d, i)) for i, d in waiting
             ]
@@ -926,88 +893,51 @@ class JobRunner:
                 materials[item.id] = found
 
         # 私有资料各有内容版本与授权，不把一人的加工结果记到别人的副本。
-        wanted: dict[str, set[str]] = {}
-        for item, _ in waiting:
-            found = materials.get(item.id)
-            if found is not None:
-                wanted.setdefault(str(found["material_id"]), set()).update(
-                    item.readings
-                )
-        copy_readings: dict[str, set[str]] = {}
-        processed_done = {"original"}
-        for a in materials.values():
-            mid = str(a.get("material_id") or "")
-            if mid not in wanted or mid in copy_readings:
-                continue
+        copies: dict[tuple[str, str, int], set[str]] = {}
+        for item_id, receipt in materials.items():
+            copy = (receipt["subject"], receipt["material_id"], receipt["version_no"])
+            copies.setdefault(copy, set()).add(item_id)
+
+        copy_readings: dict[tuple[str, str, int], set[str]] = {}
+        deliveries: list[OriginalDelivery] = []
+        for copy, item_ids in copies.items():
+            aowner, amid, avno = copy
+            wanted = {
+                kind
+                for item, _ in waiting
+                if item.id in item_ids
+                for kind in item.readings
+            }
+            a = materials[next(iter(item_ids))]
             given = a.get("readings")
-            # 旧提供方无逐读法回执，只能确认原件，不能由 has_readings 推断齐全。
-            if given is None:
-                ready: set[str] = set()
-            elif isinstance(given, list) and all(
+            if not isinstance(given, list) or not all(
                 isinstance(r, str)
                 and r in {"original", "text", "pages", "table", "index", "parse"}
                 for r in given
             ):
-                ready = set(given)
-            else:
                 raise SupplyError(
                     502, "unexpected_response", "invalid collected readings"
                 )
+            ready = set(given)
             ready.add("original")
-            copy_readings[mid] = ready
-            missing = wanted[mid] - ready
-            if not missing:
-                continue
-            owner = str(a.get("subject") or "")
-            try:
-                grant = await self.knowbase.processing_grant(
-                    mid, int(a["version_no"]), owner=owner
+            if any(materials[i].get("readings") != given for i in item_ids):
+                raise SupplyError(
+                    502, "unexpected_response", "inconsistent copy readings"
                 )
-            except SupplyError as exc:
-                if exc.status in (403, 404, 409, 422):
-                    log.warning(
-                        "supply_collected_grant_skipped owner=%s material=%s code=%s",
-                        owner,
-                        mid,
-                        exc.code,
-                    )
-                    continue
-                raise
-            try:
-                # 每种读法分别确认成功；后续写入被拒不能丢掉已经成功的回执。
-                for reading in sorted(missing):
-                    ready |= await self._process(
-                        grant,
-                        mid,
-                        content,
-                        media_type,
-                        key if facts else None,
-                        title=entry.title,
-                        published_on=entry.disclosed_on,
-                        needed={reading},
-                    )
-            except SupplyError as exc:
-                if exc.status not in (403, 404, 409, 422):
-                    raise
-                log.warning(
-                    "supply_collected_write_refused owner=%s material=%s code=%s",
-                    owner,
-                    mid,
-                    exc.code,
-                )
-            finally:
-                await self._release(grant)
-
-        deliveries: list[OriginalDelivery] = []
-        seen_copies: set[str] = set()
-        for a in materials.values():
-            amid = str(a.get("material_id") or "")
-            avno = int(a.get("version_no") or 1)
-            aowner = str(a.get("subject") or "")
-            if not amid or not aowner or amid in seen_copies:
-                continue
-            seen_copies.add(amid)
-            rset = copy_readings.get(amid, processed_done)
+            ready |= await self._delivered_readings(
+                origin,
+                aowner,
+                amid,
+                avno,
+                wanted - ready,
+                content,
+                media_type,
+                key if facts else None,
+                entry,
+                job_id,
+                item_ids,
+            )
+            copy_readings[copy] = ready
             deliveries.append(
                 OriginalDelivery(
                     handoff=str(origin.handoff),
@@ -1020,7 +950,7 @@ class JobRunner:
                     owner_subject=aowner,
                     knowbase_material_id=amid,
                     knowbase_version_no=avno,
-                    readings=tuple(sorted(rset)),
+                    readings=tuple(sorted(ready)),
                     delivered_at=now,
                 )
             )
@@ -1036,10 +966,10 @@ class JobRunner:
         for item_id, found in materials.items():
             mid = str(found["material_id"])
             vno = int(found["version_no"])
-            item_done = copy_readings.get(mid, processed_done)
+            item_done = copy_readings[found["subject"], mid, vno]
             parts[item_id] = self._receipt(entry, original, mid, vno, item_done)[0]
             all_done = item_done if all_done is None else all_done & item_done
-        return parts, all_done or processed_done
+        return parts, all_done or {"original"}
 
     @staticmethod
     def _receipt(
@@ -1052,7 +982,7 @@ class JobRunner:
         return (
             {
                 "material_id": str(material_id),
-                "version_no": int(version_no or 1),
+                "version_no": version_no,
                 "sha256": original.sha256,
                 "readings": sorted(done),
                 "channel_doc_id": entry.channel_doc_id,
@@ -1072,141 +1002,111 @@ class JobRunner:
 
     # —— 加工 ——
 
-    async def _process(
+    async def _delivered_readings(
         self,
-        grant: str,
+        origin: Origin,
+        owner: str,
         material_id: str,
+        version_no: int,
+        missing: set[str],
         content: bytes,
-        media_type: str,
-        facts_key: DescriptionKey | None,
-        *,
-        needed: set[str] | None = None,
-        title: str | None = None,
-        published_on: date | None = None,
+        media: str,
+        key: DescriptionKey | None,
+        entry: Entry,
+        job_id: str,
+        item_ids: set[str],
     ) -> set[str]:
-        """凭加工授权写回读法（0045 第 3.4 节）：PDF 写按页文字，`facts_key` 给了（定期报告
-        全文）再抽三张合并报表；网页、文本、Markdown 写正文；表格还没有写回格式。没成的
-        照实写原因。回写成了哪几种。"""
-        form = form_of(media_type)
-        done: set[str] = set()
-        if form == "pdf":
-            pages = (
-                await self._write_pages(grant, material_id, content)
-                if needed is None or "pages" in needed
-                else None
+        """Reserve only requested, live readings from this delivery."""
+
+        async def needed(reading: str) -> bool:
+            return any(
+                i.id in item_ids and reading in i.readings
+                for i, _ in await self.repo.waiting_items(job_id)
             )
-            if pages is not None:
-                done.add("pages")
-            if needed is not None and "text" in needed:
-                try:
-                    text_pages = (
-                        pages
-                        if pages is not None
-                        else await asyncio.to_thread(
-                            pages_reading, content, self.pdf_pages
-                        )
-                    )
-                    body = pdf_text_reading(text_pages)
-                except Exception:
-                    await self.knowbase.write_failed(
-                        grant, "text", PDF_TEXT_VERSION, "no_text_found"
-                    )
-                else:
-                    await self.knowbase.write_text(
-                        grant,
-                        PDF_TEXT_VERSION,
-                        body,
-                        title=title,
-                        published_on=published_on,
-                    )
-                    done.add("text")
-            if (
-                (needed is None or "table" in needed)
-                and facts_key is not None
-                and await self._write_facts(grant, material_id, content, facts_key)
-            ):
-                done.add("table")
-            return done
-        if form in ("html", "text") or (
-            form == "table"
-            and needed == {"text"}
-            and "text" in processing_rules(media_type)
-        ):
-            if needed is not None and "text" not in needed:
-                return done
-            try:
-                reading = await asyncio.to_thread(
-                    text_reading,
-                    content,
-                    media_type,
-                    title=title,
-                    published_on=published_on,
+
+        ready = set()
+        for kind, rule in processing_rules(media).items():
+            if kind not in missing or not await needed(kind):
+                continue
+            order, first = await self.repo.reserve_reading(
+                ProcessingOrder(
+                    owner=owner,
+                    material_id=material_id,
+                    version_no=version_no,
+                    operation=uuid.uuid4(),
+                    handoff=origin.handoff,
+                    kind=kind,
+                    rule=rule,
                 )
-            except (ValueError, UnicodeDecodeError) as exc:
-                log.warning("supply_text_failed material=%s error=%s", material_id, exc)
-                await self.knowbase.write_failed(
-                    grant, "text", TEXT_VERSION, "no_text_found"
+            )
+            if first:
+                await self._execute_reading(order, content, media, key, entry, needed)
+            status = await self._progress(order)
+            if status in ("ready", "failed", "withdrawn"):
+                await self.repo.record_reading(order, status)
+            if status == "ready" and order.rule == rule:
+                ready.add(kind)
+        return ready
+
+    async def _execute_reading(
+        self,
+        order: ProcessingOrder,
+        content: bytes | None = None,
+        media: str = "",
+        key: DescriptionKey | None = None,
+        entry: Entry | None = None,
+        needed: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> None:
+        """Claim and write only this order. Never interpret a lost POST as a failure."""
+        grant = None
+        try:
+            grant = await self.knowbase.processing_grant(order)
+            if content is None:
+                if self.reader is None:
+                    raise SupplyError(503, "reader_not_configured", "missing reader")
+                content, media = await self.reader.content(
+                    grant, order.material_id, order.version_no
                 )
-                return done
-            await self.knowbase.write_text(
+            if processing_rules(media).get(order.kind) != order.rule:
+                raise SupplyError(
+                    409, "processing_changed", "check the rule and source"
+                )
+            post = await asyncio.to_thread(
+                prepare_result,
+                self.knowbase,
                 grant,
-                TEXT_VERSION,
-                reading.body,
-                title=reading.title,
-                published_on=reading.published_on,
+                order,
+                content,
+                media,
+                key,
+                entry,
+                self.pdf_pages,
+                self.pdf_words,
             )
-            done.add("text")
-            return done
-        # Excel、CSV：表格整理还没有写回格式（knowbase 的表格读法只收财报事实行）；
-        # 别的认不得的内容：照实记「没成」，免得一直留在待加工清单里
-        kind, reason = (
-            ("table", "table_format_not_supported")
-            if form == "table"
-            else ("text", "unsupported_media_type")
-        )
-        await self.knowbase.write_failed(grant, kind, TEXT_VERSION, reason)
-        return done
-
-    async def _write_pages(
-        self, grant: str, material_id: str, pdf: bytes
-    ) -> list[dict[str, object]] | None:
-        try:
-            pages = await asyncio.to_thread(pages_reading, pdf, self.pdf_pages)
-            if not pages:
-                raise ValueError("no pages")
+            if needed and not await needed(order.kind):
+                await self.knowbase.withdraw_processing(order)
+                return
+            await post()
         except Exception as exc:
-            log.warning("supply_pages_failed material=%s error=%s", material_id, exc)
-            await self.knowbase.write_failed(
-                grant, "pages", PAGES_VERSION, "unreadable"
-            )
-            return None
-        await self.knowbase.write_pages(grant, PAGES_VERSION, pages)
-        return pages
-
-    async def _write_facts(
-        self, grant: str, material_id: str, pdf: bytes, key: DescriptionKey
-    ) -> bool:
-        try:
-            facts = await asyncio.to_thread(report_statements, pdf, key, self.pdf_words)
-        except Exception as exc:
-            log.warning("supply_facts_failed material=%s error=%s", material_id, exc)
-            await self.knowbase.write_failed(
-                grant, "table", FACTS_VERSION, "unreadable"
-            )
-            return False
-        if not facts.raw:
-            reason = ";".join(facts.problems)[:450] or "no statements found"
-            await self.knowbase.write_failed(grant, "table", FACTS_VERSION, reason)
-            return False
-        if facts.problems:
             log.warning(
-                "supply_facts_diagnostics material=%s count=%s problems=%s",
-                material_id,
-                len(facts.problems),
-                facts.problems[:50],
+                "supply_processing_check op=%s error=%s",
+                order.operation,
+                exc.code if isinstance(exc, SupplyError) else type(exc).__name__,
             )
-        await self.knowbase.write_facts(grant, FACTS_VERSION, facts.raw, facts.standard)
-        return True
+        finally:
+            if grant:
+                await self._release(grant)
+
+    async def _progress(self, order: ProcessingOrder) -> str:
+        try:
+            return await self.knowbase.processing_progress(order)
+        except Exception as exc:
+            log.warning(
+                "supply_receipt_unconfirmed op=%s error=%s",
+                order.operation,
+                type(exc).__name__,
+            )
+            return "unconfirmed"
 
     # —— 上传资料的加工作业 ——
 
@@ -1226,7 +1126,7 @@ class JobRunner:
             # 旧作业只有版号，无法推断已派的范围和结果。
             await self._hold_processing(job, attempt, "order_unconfirmed", token)
             return "held"
-        if str(order.operation) != job.id:
+        if order.handoff is not None or str(order.operation) != job.id:
             await self._hold_processing(job, attempt, "operation_mismatch", token)
             return "held"
         if job.attempts > 1:
@@ -1245,62 +1145,13 @@ class JobRunner:
                 token=token,
             )
             return "retry"
-        grant = None
-        try:
-            grant = await self.knowbase.processing_grant(
-                order.material_id, order.version_no, owner=order.owner, order=order
-            )
-            content, media = await self.reader.content(
-                grant, order.material_id, order.version_no
-            )
-            if processing_rules(media).get(order.kind) != order.rule:
-                raise SupplyError(
-                    409, "processing_changed", "check the rule and source"
-                )
-            if order.kind == "table":
-                try:
-                    pages = await asyncio.to_thread(
-                        pages_reading, content, self.pdf_pages
-                    )
-                    key = recognize_periodic(pages)
-                except Exception as exc:
-                    log.warning(
-                        "supply_cover_failed job=%s error=%s",
-                        job.id,
-                        type(exc).__name__,
-                    )
-                    key = None
-                if key is None:
-                    await self.knowbase.write_failed(
-                        grant, order.kind, order.rule, "report_not_recognized"
-                    )
-                else:
-                    await self._write_facts(grant, order.material_id, content, key)
-            else:
-                await self._process(
-                    grant, order.material_id, content, media, None, needed={order.kind}
-                )
-        except Exception as exc:
-            log.warning(
-                "supply_processing_check job=%s error=%s",
-                job.id,
-                exc.code if isinstance(exc, SupplyError) else type(exc).__name__,
-            )
-        finally:
-            if grant:
-                await self._release(grant)
+        await self._execute_reading(order)
         return await self._check_processing(job, attempt, order, token)
 
     async def _check_processing(
         self, job: Job, attempt: str, order: ProcessingOrder, token: str | None
     ) -> str:
-        try:
-            status = await self.knowbase.processing_progress(order)
-        except Exception as exc:
-            log.warning(
-                "supply_receipt_unconfirmed job=%s error=%s", job.id, type(exc).__name__
-            )
-            status = "unconfirmed"
+        status = await self._progress(order)
         if status in ("ready", "failed", "withdrawn"):
             outcome = "done" if status == "ready" else status
             await self._finish(

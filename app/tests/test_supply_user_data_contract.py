@@ -72,7 +72,6 @@ async def test_collected_receipt_keeps_partial_readings_and_version_references()
         "material_id": "material-1",
         "version_no": 2,
         "created": False,
-        "has_readings": True,
         "readings": ["text"],
         "renditions": [
             {

@@ -203,7 +203,8 @@ async def test_a_url_on_a_new_site_waits_for_review_then_is_fetched(db):
     assert ("grant", "alice") in w.knowbase.calls
     assert ("grant", "bob") in w.knowbase.calls
     # 加工授权用完交还（独立审第 11 条）
-    assert w.reader.released == ["g-1", "g-1"]
+    assert len(w.reader.released) == 2
+    assert set(w.reader.released) == {str(o.operation) for o in w.knowbase.orders}
 
 
 async def test_follow_links_takes_at_most_twenty_files_and_reports_the_rest(db):
@@ -350,11 +351,11 @@ async def test_review_1_a_redelivered_version_reports_what_was_really_done(db):
         sum(1 for c in w.knowbase.calls if c[0] == "grant") == grants + 1
     )  # 尝试补加工，但表仍失败
     w.runner.pdf_words = working_words
-    # 原件记录里没记读法：重新领授权加工
+    # 原件记录里没记读法，原件需求也不能触发额外加工。
     await sql(db, "UPDATE supply_original_delivery SET readings = '[]'")
     _, again = await submit(w, "carol", KEY, n=3)
     assert await w.runner.run(await job_of(db, again[0].id)) == "done"
-    assert sum(1 for c in w.knowbase.calls if c[0] == "grant") == grants + 2
+    assert sum(1 for c in w.knowbase.calls if c[0] == "grant") == grants + 1
 
 
 class AttachingCatalog(FakeCatalog):

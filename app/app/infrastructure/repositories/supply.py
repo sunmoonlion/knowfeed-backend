@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.domain.processing_order import ProcessingOrder
 from app.domain.supply.catalog import url_job
 from app.domain.supply.models import (
     REASON_CHANNEL_DISABLED,
@@ -674,6 +675,54 @@ class SqlSupplyRepository:
         return await self.settle_items(
             [i.id for i in items], "cancelled", at, reason=reason
         )
+
+    async def reserve_reading(
+        self, order: ProcessingOrder
+    ) -> tuple[ProcessingOrder, bool]:
+        """Commit the operation before claiming. Recovery always reads the saved ID."""
+        values = order.model_dump()
+        async with self._sessions()() as session, session.begin():
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": f"reading:{order.material_id}:{order.version_no}:{order.kind}"},
+            )
+            prior = (
+                (
+                    await session.execute(
+                        text("""
+                SELECT operation, handoff, owner, material_id, version_no, kind, rule
+                  FROM supply_reading WHERE owner=:owner AND material_id=:material_id
+                   AND version_no=:version_no AND kind=:kind
+                   AND (handoff=:handoff OR status<>'failed')
+                 ORDER BY handoff=:handoff DESC LIMIT 1
+            """),
+                        values,
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if prior:
+                return ProcessingOrder.model_validate(prior), False
+            await session.execute(
+                text("""
+                INSERT INTO supply_reading
+                    (operation,handoff,owner,material_id,version_no,kind,rule)
+                VALUES (:operation,:handoff,:owner,:material_id,:version_no,:kind,:rule)
+            """),
+                values,
+            )
+            return order, True
+
+    async def record_reading(self, order: ProcessingOrder, status: str) -> None:
+        async with self._sessions()() as session, session.begin():
+            await session.execute(
+                text("""
+                UPDATE supply_reading SET status=:status
+                 WHERE operation=:op AND status='unconfirmed'
+            """),
+                dict(op=order.operation, status=status),
+            )
 
     async def prior_public_readings(
         self, original_id: str, material_id: str, version_no: int

@@ -70,6 +70,8 @@ class FakeKnowbase:
         self.delivered: list[dict] = []
         self.pending: list[ProcessingOrder] = []
         self.progress = "ready"
+        self.orders = []
+        self.results = {}
 
     async def check_confirmation(self, confirmation_id, subject):
         found = self.confirmations.get(confirmation_id)
@@ -99,6 +101,8 @@ class FakeKnowbase:
                 "material_id": f"m-{number}-{n}",
                 "version_no": 1,
                 "created": self.created,
+                "readings": [],
+                "renditions": [],
             }
             for n, b in enumerate(kw["beneficiaries"], start=1)
         ]
@@ -107,14 +111,19 @@ class FakeKnowbase:
         self.calls.append(("references", sorted(references)))
         return len(references)
 
-    async def processing_grant(
-        self, material_id, version_no, *, owner="public:disclosure", order=None
-    ):
-        self.calls.append(("grant", owner))
-        return "g-1"
+    async def processing_grant(self, order):
+        self.orders.append(order)
+        self.calls.append(("grant", order.owner))
+        return str(order.operation) if order.handoff else "g-1"
+
+    async def withdraw_processing(self, order):
+        self.calls.append(("withdraw", order.operation))
+        self.results[str(order.operation)] = "withdrawn"
 
     async def processing_progress(self, order):
         self.calls.append(("check", order.operation))
+        if order.handoff:
+            return self.results.get(str(order.operation), "unconfirmed")
         return self.progress
 
     async def pending_processing(self, limit):
@@ -123,18 +132,22 @@ class FakeKnowbase:
     async def write_text(
         self, grant_id, processor_version, body, *, title, published_on
     ):
+        self.results[grant_id] = "ready"
         self.calls.append(("text", (body, title, published_on)))
         return {}
 
     async def write_pages(self, grant_id, processor_version, pages):
+        self.results[grant_id] = "ready"
         self.calls.append(("pages", len(pages)))
         return {}
 
     async def write_failed(self, grant_id, kind, processor_version, reason):
+        self.results[grant_id] = "failed"
         self.calls.append(("failed", kind))
         return {}
 
     async def write_facts(self, grant_id, processor_version, raw, standard):
+        self.results[grant_id] = "ready"
         self.calls.append(("facts", (raw, standard)))
         return {}
 
@@ -337,7 +350,16 @@ async def test_one_shared_job_delivers_to_knowbase_and_settles_every_waiting_ite
     assert await w.runner.run(job_id) == "done"
 
     kinds = [c[0] for c in w.knowbase.calls]
-    assert kinds == ["deliver", "grant", "pages", "facts", "references"]
+    assert kinds == [
+        "deliver",
+        "grant",
+        "pages",
+        "check",
+        "grant",
+        "facts",
+        "check",
+        "references",
+    ]
     refs = dict(w.knowbase.calls)["references"]
     assert [s for s, _ in refs] == ["alice", "bob"]
     raw, standard = dict(w.knowbase.calls)["facts"]
@@ -467,7 +489,7 @@ async def test_a_disclosure_window_delivers_each_announcement_as_its_own_materia
     job_id = str(await sql(db, "SELECT id FROM supply_job"))
     assert await w.runner.run(job_id) == "done"
     kinds = [c[0] for c in w.knowbase.calls]
-    assert kinds == ["deliver", "grant", "pages", "references"] * 2  # 不抽表
+    assert kinds == ["deliver", "grant", "pages", "check", "references"] * 2  # 不抽表
     first = w.knowbase.delivered[0]
     assert (first["doc_type"], first["topics"], first["edition"]) == (
         "interim_announcement",

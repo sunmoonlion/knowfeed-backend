@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from app.domain.original_evidence import Origin
-from app.domain.processing_order import ProcessingOrder
+from app.domain.processing_order import FACTS_VERSION, ProcessingOrder
 from app.domain.supply.models import DescriptionKey, SupplyError
 from app.infrastructure.external.knowbase_supply import HttpKnowbase
 
@@ -45,6 +45,37 @@ def client(handler) -> tuple[HttpKnowbase, list[httpx.Request]]:
     )
 
 
+def offer():
+    return ProcessingOrder(
+        owner="public:disclosure",
+        material_id="m-1",
+        version_no=1,
+        kind="pages",
+        rule="pages-pdfplumber-1",
+        operation=UUID(int=43),
+        handoff=UUID(int=2),
+    )
+
+
+def grant_for(order, key):
+    return dict(
+        grant_id=key,
+        ref=f"reading:{order.operation}",
+        beneficiary=order.owner,
+        process="processing",
+        executor_app="knowfeed",
+        revoked_at=None,
+        items=[
+            dict(
+                material_id=order.material_id,
+                version_no=order.version_no,
+                basis="processing",
+                content_owner=order.owner,
+            )
+        ],
+    )
+
+
 async def test_requests_follow_the_knowbase_endpoints():
     replies = {
         "/service/public-originals": {
@@ -54,7 +85,7 @@ async def test_requests_follow_the_knowbase_endpoints():
             "created": True,
         },
         "/service/public-originals/m-1/references": {"recorded": 2},
-        "/processing/grants": {"grant_id": "g-1"},
+        "/processing/grants": grant_for(offer(), "g-1"),
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -136,42 +167,47 @@ async def test_requests_follow_the_knowbase_endpoints():
         "version_no": 1,
         "references": [{"subject": "alice", "ref": "demand:d:c1"}],
     }
-    assert await kb.processing_grant("m-1", 1) == "g-1"
-    assert json.loads(seen[2].content) == {
-        "owner": "public:disclosure",
-        "material_id": "m-1",
-        "version_no": 1,
-    }
-    await kb.write_pages("g-1", "p-1", [{"page": 1, "text": "x"}])
+    assert await kb.processing_grant(offer()) == "g-1"
+    assert json.loads(seen[2].content) == offer().model_dump(mode="json")
+    await kb.write_pages("g-1", offer().rule, [{"page": 1, "text": "x"}])
     assert seen[3].url.path.endswith("/processing/grants/g-1/renditions/pages")
-    assert dict(seen[3].url.params) == {"processor_version": "p-1"}
+    assert dict(seen[3].url.params) == {"processor_version": offer().rule}
     assert json.loads(seen[3].content) == [{"page": 1, "text": "x"}]
-    await kb.write_failed("g-1", "table", "t-1", "scanned")
-    assert dict(seen[4].url.params) == {
-        "processor_version": "t-1",
+    table = offer().model_copy(
+        update=dict(kind="table", rule=FACTS_VERSION, operation=UUID(int=44))
+    )
+    replies["/processing/grants"] = grant_for(table, "g-2")
+    assert await kb.processing_grant(table) == "g-2"
+    await kb.write_failed("g-2", table.kind, table.rule, "scanned")
+    assert seen[5].url.path.endswith("/processing/grants/g-2/renditions/table")
+    assert dict(seen[5].url.params) == {
+        "processor_version": table.rule,
         "failed_reason": "scanned",
     }
-    await kb.write_facts("g-1", "t-1", [{"label": "营业收入"}], [])
-    assert seen[5].url.path.endswith("/processing/grants/g-1/facts")
-    assert json.loads(seen[5].content) == {
-        "processor_version": "t-1",
+    retry = table.model_copy(update=dict(operation=UUID(int=45), handoff=UUID(int=3)))
+    replies["/processing/grants"] = grant_for(retry, "g-3")
+    assert await kb.processing_grant(retry) == "g-3"
+    await kb.write_facts("g-3", retry.rule, [{"label": "营业收入"}], [])
+    assert seen[7].url.path.endswith("/processing/grants/g-3/facts")
+    assert json.loads(seen[7].content) == {
+        "processor_version": retry.rule,
         "raw": [{"label": "营业收入"}],
         "standard": [],
     }
     await kb.check_confirmation("conf-1", "alice")
-    assert seen[6].method == "GET"
-    assert seen[6].url.path.endswith("/service/confirmations/conf-1")
-    assert dict(seen[6].url.params) == {"subject": "alice"}
+    assert seen[8].method == "GET"
+    assert seen[8].url.path.endswith("/service/confirmations/conf-1")
+    assert dict(seen[8].url.params) == {"subject": "alice"}
 
 
 async def test_refusals_keep_their_code_and_outages_become_retryable():
     kb, _ = client(lambda r: httpx.Response(403, json={"code": "service_scope_denied"}))
     with pytest.raises(SupplyError) as caught:
-        await kb.processing_grant("m-1", 1)
+        await kb.processing_grant(offer())
     assert (caught.value.status, caught.value.code) == (403, "service_scope_denied")
     down, _ = client(lambda r: httpx.Response(502, text="bad gateway"))
     with pytest.raises(SupplyError) as caught:
-        await down.processing_grant("m-1", 1)
+        await down.processing_grant(offer())
     assert caught.value.status == 503  # 作业按可重试处理
 
 
@@ -186,13 +222,7 @@ async def test_processing_uploads_pending_list_grant_text_and_reading_by_grant()
         if path == "/processing/grants":
             return httpx.Response(
                 201,
-                json={
-                    "grant_id": "g-9",
-                    "ref": f"reading:{order.operation}",
-                    "beneficiary": "alice",
-                    "process": "processing",
-                    "executor_app": "knowfeed",
-                },
+                json=grant_for(order, "g-9"),
             )
         return httpx.Response(201, json={})
 
@@ -207,7 +237,7 @@ async def test_processing_uploads_pending_list_grant_text_and_reading_by_grant()
     kb, seen = client(handler)
     assert await kb.pending_processing(50) == [order]
     assert dict(seen[0].url.params) == {"limit": "50"}
-    assert await kb.processing_grant("m-9", 2, owner="alice", order=order) == "g-9"
+    assert await kb.processing_grant(order) == "g-9"
     assert json.loads(seen[1].content) == order.model_dump(mode="json")
     await kb.write_text(
         "g-9", "text-1", "正文", title="标题", published_on=date(2026, 10, 1)

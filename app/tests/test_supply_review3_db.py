@@ -189,10 +189,10 @@ async def test_item_2_and_11_collected_grant_fallback_and_missing_beneficiary_fa
         ans = await orig_deliver(**kw)
         return [a for a in ans if a["subject"] != "carol"]
 
-    async def grant_refuse_alice(material_id, version_no, *, owner="public:disclosure"):
-        if owner == "alice":
+    async def grant_refuse_alice(order):
+        if order.owner == "alice":
             raise SupplyError(422, "material_withdrawn", "alice withdrew")
-        return await orig_grant(material_id, version_no, owner=owner)
+        return await orig_grant(order)
 
     w.knowbase.deliver_collected = partial_collected  # type: ignore[method-assign]
     w.knowbase.processing_grant = grant_refuse_alice  # type: ignore[method-assign]

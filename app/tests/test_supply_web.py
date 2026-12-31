@@ -576,6 +576,8 @@ async def test_knowbase_supply_checks_a_subscription_and_sends_a_collected_origi
                     {
                         "subject": "alice",
                         "item_ref": "demand:d:c1",
+                        "readings": [],
+                        "renditions": [],
                         "material_id": "m-1",
                         "version_no": 1,
                         "created": True,
@@ -661,10 +663,14 @@ async def test_page_work_runs_off_the_event_loop():
         pdf_pages=Pages(),
         pdf_words=create_autospec(PdfWords, instance=True),
     )
-    assert await runner._write_pages("g", "m", b"%PDF-1.7") == [
-        {"page": 1, "text": "x"}
-    ]
-    target.write_pages.assert_awaited_once()
+    from test_supply_db import upload_order
+
+    order = upload_order("m")
+    target.processing_grant.return_value = "g"
+    await runner._execute_reading(order, b"%PDF-1.7", "application/pdf")
+    target.write_pages.assert_awaited_once_with(
+        "g", order.rule, [{"page": 1, "text": "x"}]
+    )
     assert threads and threads[0] != threading.get_ident()
 
 

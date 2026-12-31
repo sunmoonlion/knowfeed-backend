@@ -12,10 +12,9 @@ from app.domain.supply.models import SupplyError
 
 
 class PerCopyKnowbase(FakeKnowbase):
-    def __init__(self, ready=None, *, legacy=False):
+    def __init__(self, ready=None):
         super().__init__()
         self.ready = ready or {}
-        self.legacy = legacy
         self.writes = []
 
     async def deliver_collected(self, **kw):
@@ -27,53 +26,53 @@ class PerCopyKnowbase(FakeKnowbase):
                 "material_id": b["subject"],
                 "version_no": 1,
                 "created": False,
-                "has_readings": True,
-                **(
-                    {}
-                    if self.legacy
-                    else {"readings": sorted(self.ready.get(b["subject"], set()))}
-                ),
+                "readings": sorted(self.ready.get(b["subject"], set())),
+                "renditions": [],
             }
             for b in kw["beneficiaries"]
         ]
 
-    async def processing_grant(
-        self, material_id, version_no, *, owner="public:disclosure"
-    ):
-        assert material_id == owner
-        self.calls.append(("grant", owner))
-        return owner
+    async def processing_grant(self, order):
+        assert order.material_id == order.owner and order.handoff
+        return await super().processing_grant(order)
+
+    def holder(self, grant_id, kind):
+        [order] = [o for o in self.orders if str(o.operation) == grant_id]
+        assert kind == order.kind
+        return order.owner
 
     async def write_pages(self, grant_id, processor_version, pages):
-        self.writes.append((grant_id, "pages"))
-        self.ready.setdefault(grant_id, set()).add("pages")
+        owner = self.holder(grant_id, "pages")
+        self.writes.append((owner, "pages"))
+        self.ready.setdefault(owner, set()).add("pages")
+        self.results[grant_id] = "ready"
         return {}
 
     async def write_facts(self, grant_id, processor_version, raw, standard):
-        self.writes.append((grant_id, "table"))
-        self.ready.setdefault(grant_id, set()).add("table")
+        owner = self.holder(grant_id, "table")
+        self.writes.append((owner, "table"))
+        self.ready.setdefault(owner, set()).add("table")
+        self.results[grant_id] = "ready"
         return {}
 
 
-async def world(db, ready=None, *, legacy=False):
+async def world(db, ready=None):
     w = World(db)
     await sql(db, "UPDATE supply_channel SET zone = 'collected' WHERE id = 'cninfo'")
-    w.knowbase = PerCopyKnowbase(ready, legacy=legacy)
+    w.knowbase = PerCopyKnowbase(ready)
     w.demands.knowbase = w.runner.knowbase = w.knowbase
     w.confirm("conf-1", "alice", KEY)
     return w
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_any_reading_boolean_does_not_skip_missing_tables(db, legacy):
-    w = await world(db, {"alice": {"text"}}, legacy=legacy)
+async def test_ready_text_does_not_skip_missing_tables(db):
+    w = await world(db, {"alice": {"text"}})
     demand, items, _ = await w.submit()
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
     _, got = await w.demands.get("knowbench", demand.id)
     assert got[0].status == "ready"
     assert w.knowbase.writes == [("alice", "pages"), ("alice", "table")]
-    if not legacy:
-        assert "text" in got[0].receipt["readings"]
+    assert "text" in got[0].receipt["readings"]
 
 
 async def test_only_missing_readings_are_processed_and_each_copy_has_own_grant(db):
@@ -123,7 +122,8 @@ async def test_authorization_revoked_after_pages_preserves_success_and_other_own
     write = w.knowbase.write_facts
 
     async def denied_for_alice(grant_id, processor_version, raw, standard):
-        if grant_id == "alice":
+        if w.knowbase.holder(grant_id, "table") == "alice":
+            w.knowbase.results[grant_id] = "withdrawn"
             raise SupplyError(403, "grant_revoked", "synthetic revocation")
         return await write(grant_id, processor_version, raw, standard)
 
@@ -142,7 +142,7 @@ async def test_authorization_revoked_after_pages_preserves_success_and_other_own
     assert ("alice", "table") not in w.knowbase.writes
 
 
-@pytest.mark.parametrize("readings", ["table", ["made_up"], [1]])
+@pytest.mark.parametrize("readings", [None, "table", ["made_up"], [1]])
 async def test_malformed_ready_list_cannot_produce_a_success_receipt(db, readings):
     w = await world(db)
     deliver = w.knowbase.deliver_collected
@@ -250,3 +250,94 @@ async def test_one_copy_receipt_cannot_complete_two_demands_for_one_owner(db):
     assert await w.runner.run(await job_of(db, a[0].id)) == "done"
     assert (await w.demands.get("knowbench", first.id))[1][0].status == "ready"
     assert (await w.demands.get("knowbench", second.id))[1][0].status == "failed"
+
+
+async def test_withdrawn_demand_cancels_only_its_claim_before_write(db):
+    w = await world(db)
+    _, items, _ = await w.submit(readings=("pages",))
+    claim = w.knowbase.processing_grant
+
+    async def withdraw_during_claim(order):
+        grant = await claim(order)
+        await sql(
+            db,
+            "UPDATE supply_demand_item SET status='failed' WHERE id=:id",
+            id=items[0].id,
+        )
+        return grant
+
+    w.knowbase.processing_grant = withdraw_during_claim
+    await w.runner.run(await job_of(db, items[0].id))
+    [order] = w.knowbase.orders
+    assert ("withdraw", order.operation) in w.knowbase.calls
+    assert not w.knowbase.writes
+    assert await sql(db, "SELECT status FROM supply_reading") == "withdrawn"
+
+
+@pytest.mark.parametrize("lost", ["claim", "write"])
+async def test_unobserved_delivery_only_checks_the_saved_operation(db, lost):
+    w = await world(db)
+    _, items, _ = await w.submit(readings=("pages",))
+    claim = w.knowbase.processing_grant
+    post = w.knowbase.write_pages
+
+    async def lost_claim(order):
+        await claim(order)
+        raise TimeoutError()
+
+    async def lost_write(*args):
+        await post(*args)
+        raise TimeoutError()
+
+    if lost == "claim":
+        w.knowbase.processing_grant = lost_claim
+    else:
+        w.knowbase.write_pages = lost_write
+    await w.runner.run(await job_of(db, items[0].id))
+    [order] = w.knowbase.orders
+    assert order.kind == "pages"
+    assert ("check", order.operation) in w.knowbase.calls
+    assert await sql(db, "SELECT status FROM supply_reading") == (
+        "ready" if lost == "write" else "unconfirmed"
+    )
+    assert len(w.knowbase.writes) == (1 if lost == "write" else 0)
+    from uuid import uuid4
+
+    other = order.model_copy(update=dict(operation=uuid4(), handoff=uuid4()))
+    assert await w.runner.repo.reserve_reading(other) == (order, False)
+    assert await sql(db, "SELECT count(*) FROM supply_reading") == 1
+
+
+async def test_upgrade_preserves_jobs_and_downgrade_preserves_operation(db):
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy.exc import DBAPIError
+    from test_durable_delivery_db import ROOT
+
+    path = ROOT / "alembic/versions/20261231_0032_supply_reading.py"
+    spec = spec_from_file_location(path.stem, path)
+    migration = module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    async def apply(step):
+        def run(conn):
+            with Operations.context(MigrationContext.configure(conn)):
+                step()
+
+        async with db() as session, session.begin():
+            await (await session.connection()).run_sync(run)
+
+    await apply(migration.downgrade)
+    w = await world(db)
+    _, items, _ = await w.submit(readings=("pages",))
+    job = await job_of(db, items[0].id)
+    await apply(migration.upgrade)
+    assert await job_of(db, items[0].id) == job
+    assert await sql(db, "SELECT count(*) FROM supply_reading") == 0
+    assert await w.runner.run(job) == "done"
+    [order] = w.knowbase.orders
+    with pytest.raises(DBAPIError, match="cannot drop reading operation receipts"):
+        await apply(migration.downgrade)
+    assert await sql(db, "SELECT operation FROM supply_reading") == order.operation

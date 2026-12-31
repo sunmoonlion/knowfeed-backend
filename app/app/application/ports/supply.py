@@ -90,6 +90,12 @@ class SupplyRepository(Protocol):
         """取不到换下一个渠道：（需求项，下一个渠道的作业，试过的渠道，上一条为什么没取到）。"""
         ...
 
+    async def reserve_reading(
+        self, order: ProcessingOrder
+    ) -> tuple[ProcessingOrder, bool]: ...
+
+    async def record_reading(self, order: ProcessingOrder, status: str) -> None: ...
+
     async def prior_public_readings(
         self, original_id: str, material_id: str, version_no: int
     ) -> set[str] | None: ...
@@ -437,18 +443,11 @@ class Knowbase(Protocol):
         self, material_id: str, version_no: int, references: Sequence[tuple[str, str]]
     ) -> int: ...
 
-    async def processing_grant(
-        self,
-        material_id: str,
-        version_no: int,
-        *,
-        order: ProcessingOrder | None = None,
-        owner: str = ...,
-    ) -> str:
-        """领一条加工授权：公开原件的所有者是 `public:disclosure`，上传的是本人。"""
-        ...
+    async def processing_grant(self, order: ProcessingOrder) -> str: ...
 
     async def pending_processing(self, limit: int) -> list[ProcessingOrder]: ...
+
+    async def withdraw_processing(self, order: ProcessingOrder) -> None: ...
 
     async def processing_progress(self, order: ProcessingOrder) -> str: ...
 

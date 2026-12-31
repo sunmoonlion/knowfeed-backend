@@ -39,7 +39,6 @@ from core.config import Settings, get_settings
 SUPPLY_SCOPE = "knowbase:user-data-supply"
 READ_SCOPE = "knowbase:user-data-read"
 SUPPLY_PATH = "/api/internal/v2/user-data"
-PUBLIC_OWNER = "public:disclosure"
 
 
 def _receipt(row: object) -> TypeGuard[dict[str, Any]]:
@@ -95,9 +94,8 @@ class HttpKnowbase:
         渠道审定的许可档、出处、文件名；multipart：`file` 是原件字节，`beneficiaries`
         是 JSON `[{subject, prefill, item_ref, basis}]`（预填的描述只用在这个人自己那份），
         `default_description` 是渠道条目给的未确认候选描述（`confirmed: false`）。回
-        `[{subject, item_ref, material_id, version_no, created, has_readings, readings,
-        renditions}]`。readings 是已就绪的种类，renditions 是对应版本引用；旧方缺字段
-        时不能由 has_readings 推断全齐，只能补加工本人所需读法。knowbase
+        `[{subject, item_ref, material_id, version_no, created, readings, renditions}]`。
+        按受益人和需求项核对实际就绪种类及版本引用。knowbase
         这条路没上（404、405）抛 409 `awaiting_knowbase`，调用方不交付，绝不改走公开原件层。"""
         data: dict[str, str] = {
             "beneficiaries": json.dumps(beneficiaries, ensure_ascii=False)
@@ -126,7 +124,11 @@ class HttpKnowbase:
             raise _unknown()
         receipts: list[dict[str, Any]] = []
         for row in body:
-            if not _receipt(row):
+            if (
+                not _receipt(row)
+                or not isinstance(row.get("readings"), list)
+                or not isinstance(row.get("renditions"), list)
+            ):
                 raise _unknown()
             owner, ref = row.get("subject"), row.get("item_ref")
             if (
@@ -241,34 +243,27 @@ class HttpKnowbase:
         )
         return int(body["recorded"])
 
-    async def processing_grant(
-        self,
-        material_id: str,
-        version_no: int,
-        *,
-        order: ProcessingOrder | None = None,
-        owner: str = PUBLIC_OWNER,
-    ) -> str:
+    async def processing_grant(self, order: ProcessingOrder) -> str:
         body = await self._call(
-            "POST",
-            "/processing/grants",
-            json_body=order.model_dump(mode="json")
-            if order
-            else {
-                "owner": owner,
-                "material_id": material_id,
-                "version_no": version_no,
-            },
+            "POST", "/processing/grants", json_body=order.model_dump(mode="json")
         )
         grant = body.get("grant_id")
-        if not isinstance(grant, str) or not grant:
-            raise _unknown()
-        if order and (
-            body.get("ref") != f"reading:{order.operation}"
+        items = body.get("items")
+        if (
+            not isinstance(grant, str)
+            or not grant
+            or body.get("ref") != f"reading:{order.operation}"
             or body.get("beneficiary") != order.owner
             or body.get("process") != "processing"
             or body.get("executor_app") != "knowfeed"
             or body.get("revoked_at") is not None
+            or not isinstance(items, list)
+            or len(items) != 1
+            or not isinstance(items[0], dict)
+            or items[0].get("material_id") != order.material_id
+            or items[0].get("version_no") != order.version_no
+            or items[0].get("basis") != "processing"
+            or items[0].get("content_owner") != order.owner
         ):
             raise _unknown()
         return grant
@@ -282,8 +277,18 @@ class HttpKnowbase:
         except ValidationError:
             raise _unknown() from None
 
+    async def withdraw_processing(self, order: ProcessingOrder) -> None:
+        result = await self._call(
+            "POST", "/processing/withdrawals", json_body=order.model_dump(mode="json")
+        )
+        self._verified_status(order, result)
+
     async def processing_progress(self, order: ProcessingOrder) -> str:
         body = await self._call("GET", f"/processing/attempts/{order.operation}")
+        return self._verified_status(order, body)
+
+    @staticmethod
+    def _verified_status(order: ProcessingOrder, body: dict[str, Any]) -> str:
         try:
             progress = ProcessingProgress.model_validate(body)
         except ValidationError:
