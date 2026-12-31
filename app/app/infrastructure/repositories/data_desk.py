@@ -24,6 +24,7 @@ from app.application.errors.exceptions import (
 )
 from app.domain.security import Principal
 from app.domain.security.staff_policy import APP
+from app.infrastructure.repositories.supply_returns import review
 from app.infrastructure.storage.postgres import get_postgres
 
 SUPERVISOR = APP + ".supervisor"
@@ -58,13 +59,19 @@ async def release_revoked(principal: Principal, assigned: tuple[str, ...]) -> No
 
 
 def _entry(row, role: str) -> Entry:
-    origin = row.source_state == "origin_review"
-    quality = row.source_state == "reading_quality"
+    if row.source_state == "origin_review":
+        label, kind = "核对资料出处", "origin"
+    elif row.source_state == "reading_quality":
+        label, kind = "读法质检异常", "quality"
+    elif row.source_state == "source_return":
+        label, kind = "原件质检退回", "return"
+    else:
+        label, kind = LABEL, "job"
     return Entry(
         id=row.id,
         duty=row.duty,
-        label="核对资料出处" if origin else ("读法质检异常" if quality else LABEL),
-        kind="origin" if origin else ("quality" if quality else "job"),
+        label=label,
+        kind=kind,
         revision=row.revision,
         received_at=row.received_at,
         due_at=row.due_at,
@@ -112,6 +119,7 @@ async def _list(
             AND (:term='' OR strpos(id::text,:term)>0
                  OR strpos(CASE WHEN source_state='origin_review' THEN '核对资料出处'
                                 WHEN source_state='reading_quality' THEN '读法质检异常'
+                                WHEN source_state='source_return' THEN '原件质检退回'
                                 ELSE CAST(:label AS text) END,:term)>0)
         ), page AS (
           SELECT * FROM permitted WHERE :initial OR
@@ -302,6 +310,11 @@ async def process(
                 update={
                     "items": [_entry(row, role)],
                     "source_id": row.source_id if role == DUTY else None,
+                    "source_review": await review(
+                        db, row.id, result.operator
+                    )
+                    if row.source_state == "source_return" and role == DUTY
+                    else None,
                     "history": [
                         Record(revision=r.revision, kind=r.kind, at=r.created_at)
                         for r in history

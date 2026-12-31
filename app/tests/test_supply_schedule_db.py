@@ -837,6 +837,7 @@ async def test_upload_table_alone_and_explicit_failure_have_their_own_receipt(db
     assert await w.runner.run(job) == "failed"
     assert ("failed", "pages") in w.knowbase.calls
     assert ("failed", "text") not in w.knowbase.calls
+    assert await sql(db, "SELECT count(*) FROM data_case WHERE closed_at IS NULL") == 0
 
 
 async def test_lost_page_receipt_and_worker_restart_only_check_the_operation(db):
@@ -893,6 +894,7 @@ async def test_processing_handover_uses_locked_attempt_count(db):
     await sql(db, "UPDATE supply_job SET attempts=1")
     assert stale is not None
     assert await w.runner._run_process(stale) == "withdrawn"
+    assert await sql(db, "SELECT count(*) FROM data_case WHERE closed_at IS NULL") == 0
     assert w.knowbase.calls == [("check", order.operation)]
 
 

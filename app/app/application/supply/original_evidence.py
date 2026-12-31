@@ -1,21 +1,23 @@
 """Separate one requested delivery from the publisher evidence supplied to KnowBase."""
 
 import json
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from app.domain.original_evidence import Origin
 from app.domain.supply.models import Channel, Entry
 from app.domain.supply.vocabulary import is_periodic
 
 
+def handoff_id(job: str, channel: str, document: str) -> UUID:
+    # Repeated observations of this job use the original delivery number.
+    key = json.dumps([job, channel, document], separators=(",", ":"))
+    return uuid5(NAMESPACE_URL, "sunmoon:delivery:" + key)
+
+
 def origin_for(
     job_id: str, channel: Channel, entry: Entry, subject: str | None
 ) -> Origin:
-    # Retries of an operation retain this ID even if the bytes or evidence differ.
-    key = json.dumps(
-        [job_id, entry.channel_id, entry.channel_doc_id], separators=(",", ":")
-    )
-    handoff = uuid5(NAMESPACE_URL, "sunmoon:delivery:" + key)
+    handoff = handoff_id(job_id, entry.channel_id, entry.channel_doc_id)
     if channel.zone != "disclosure":
         return Origin(handoff=handoff, kind="response", evidence=job_id)
     periodic = is_periodic(entry.doc_type)

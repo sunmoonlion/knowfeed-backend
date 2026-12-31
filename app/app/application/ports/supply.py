@@ -14,6 +14,7 @@ from app.domain.processing_order import (
     HandoffResult,
     ProcessingOrder,
     PublicOriginalRead,
+    SourceReturn,
 )
 from app.domain.supply.catalog import ChannelEvent, Trial
 from app.domain.supply.models import (
@@ -231,9 +232,13 @@ class ScheduleRepository(Protocol):
 
     async def fetched_today(self, now: datetime) -> dict[str, int]: ...
 
+    async def return_cursor(self) -> int: ...
+    async def receive_returns(
+        self, requests: list[SourceReturn], at: datetime
+    ) -> None: ...
     async def reading_checks(self, now: datetime, limit: int) -> list[ReadingCheck]: ...
     async def save_check(
-        self, check: ReadingCheck, at: datetime, status: str, receipt: dict[str, object]
+        self, check: ReadingCheck, at: datetime, materials: list[dict[str, object]]
     ) -> bool: ...
 
     async def add_process_jobs(
@@ -459,6 +464,7 @@ class Knowbase(Protocol):
 
     async def processing_grant(self, order: ProcessingOrder) -> str: ...
 
+    async def source_returns(self, after: int, limit: int) -> list[SourceReturn]: ...
     async def pending_processing(self, limit: int) -> list[ProcessingOrder]: ...
 
     async def withdraw_processing(self, order: ProcessingOrder) -> None: ...

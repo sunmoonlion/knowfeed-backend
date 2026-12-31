@@ -27,8 +27,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.ports.supply import ReadingCheck
-from app.application.supply.fulfilment import awaiting_reading
-from app.domain.processing_order import ProcessingOrder
+from app.domain.processing_order import ProcessingOrder, SourceReturn
 from app.domain.supply.models import REASON_NO_ONE_WAITING
 from app.domain.supply.schedule import (
     ATTEMPT_LIMIT,
@@ -59,7 +58,7 @@ from app.infrastructure.repositories.supply import (
     _item,
     still_waiting,
 )
-from app.infrastructure.repositories.supply_status import enqueue_status
+from app.infrastructure.repositories.supply_returns import receive, save_readings
 
 DISPATCH_LOCK = "knowfeed.supply.dispatch"
 RATE_LOCK = "knowfeed.supply.rate"
@@ -169,6 +168,17 @@ class SqlScheduleRepository:
         async with self._sessions()() as session:
             return await _fetched_today(session, now)
 
+    async def return_cursor(self) -> int:
+        async with self._sessions()() as session:
+            return int(
+                await session.scalar(text("SELECT max(sequence) FROM supply_return"))
+                or 0
+            )
+
+    async def receive_returns(self, requests: list[SourceReturn], at: datetime) -> None:
+        async with self._sessions()() as session, session.begin():
+            await receive(session, requests, at)
+
     async def reading_checks(self, now: datetime, limit: int) -> list[ReadingCheck]:
         """Claim only a lookup, committing the time limit before the network call."""
         async with self._sessions()() as session, session.begin():
@@ -195,7 +205,7 @@ class SqlScheduleRepository:
             return claimed
 
     async def save_check(
-        self, check: ReadingCheck, at: datetime, status: str, receipt: dict[str, object]
+        self, check: ReadingCheck, at: datetime, materials: list[dict[str, object]]
     ) -> bool:
         async with self._sessions()() as session, session.begin():
             row = await session.scalar(
@@ -211,30 +221,9 @@ class SqlScheduleRepository:
                 )
                 .with_for_update(of=SupplyDemandItem)
             )
-            if (
-                not row
-                or at >= check.until
-                or status not in ("ready", "partial")
-                or row.receipt == receipt
-            ):
+            if not row or at >= check.until:
                 return False
-            await session.execute(
-                text("""
-                INSERT INTO supply_reading_history(item_id,recorded_at,receipt)
-                SELECT id,updated_at,receipt FROM supply_demand_item WHERE id=:id
-            """),
-                dict(id=row.id),
-            )
-            row.receipt = receipt
-            row.status = status
-            if status == "ready":
-                row.reason = None
-            if not awaiting_reading(receipt):
-                row.reading_check_at = None
-            row.updated_at = at
-            await session.flush()
-            await enqueue_status(session, {row.demand_id}, at)
-            return True
+            return await save_readings(session, row, materials, at)
 
     async def add_process_jobs(
         self, pending: list[ProcessingOrder], now: datetime

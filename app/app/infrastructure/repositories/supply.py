@@ -1067,7 +1067,7 @@ async def settle_rows(
             at + CHECK_AFTER
             if (
                 status == "partial"
-                and reason == REASON_READINGS_INCOMPLETE
+                and reason in (REASON_READINGS_INCOMPLETE, "source_return")
                 and receipt
                 and awaiting_reading(receipt)
             )

@@ -220,6 +220,9 @@ class FakeKnowbase:
             return self.results.get(str(order.operation), "unconfirmed")
         return self.progress
 
+    async def source_returns(self, after, limit):
+        return []
+
     async def pending_processing(self, limit):
         return list(self.pending)[:limit]
 

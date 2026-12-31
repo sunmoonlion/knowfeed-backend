@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from app.application.ports.supply import Knowbase, ReadingCheck, ScheduleRepository
-from app.application.supply.fulfilment import assess, received, settle
+from app.application.supply.fulfilment import assess, received
 from app.domain.supply.models import Channel
 from app.domain.supply.schedule import (
     INLINE_WAIT_SECONDS,
@@ -127,9 +127,7 @@ class ProcessingIntake:
                 return
             evidence = await assess(self.knowbase, check.owner, item, part)
             verified.append(received(part, evidence))
-        status, _, receipt = settle(item, verified, item.receipt)
-        if receipt != item.receipt:
-            await self.repo.save_check(check, self.now(), status, receipt)
+        await self.repo.save_check(check, self.now(), verified)
 
     async def pull(self) -> int:
         """领一批待加工的，建加工作业；回新建了几个。"""
@@ -137,6 +135,9 @@ class ProcessingIntake:
         made = await self.repo.add_process_jobs(pending, self.now())
         if made:
             log.info("supply_processing_pulled pending=%s made=%s", len(pending), made)
+        after = await self.repo.return_cursor()
+        requests = await self.knowbase.source_returns(after, PENDING_BATCH)
+        await self.repo.receive_returns(requests, self.now())
         due = await self.repo.reading_checks(self.now(), 8)
         await asyncio.gather(*(self._check(check) for check in due))
         return made

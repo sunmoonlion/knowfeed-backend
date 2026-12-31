@@ -154,7 +154,7 @@ def _line(row: dict[str, object]) -> SupplyLine:
     if not isinstance(receipt, dict):
         raise ValueError("Invalid receipt")
     issue = None
-    if row["reason"] in ("original_review", "original_changed"):
+    if row["reason"] in ("original_review", "original_changed", "source_return"):
         issue = "returned"
     elif row["reason"] in UNVERIFIED_DELIVERY:
         issue = "unverified"

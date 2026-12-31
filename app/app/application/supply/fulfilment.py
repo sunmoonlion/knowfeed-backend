@@ -67,16 +67,25 @@ def settle(
     materials: list[dict[str, object]],
     extra: dict[str, object] | None = None,
 ) -> tuple[str, str | None, dict[str, object]]:
-    receipt: dict[str, object] = {**(extra or {}), "materials": materials}
+    receipt: dict[str, object] = {"materials": materials}
+    if extra:
+        for name in ("not_taken", "failed_links"):
+            if name in extra:
+                receipt[name] = extra[name]
     if receipt.get("failed_links"):
         return "partial", "linked_files_incomplete", receipt
     required = set(item.readings) - {"original"}
+    missing = False
     for part in materials:
         evidence = part["assessments"]
         if not isinstance(evidence, dict) or set(evidence) != required:
             raise SupplyError(409, "original_unknown", "check the handoff")
+        if any(check.get("reason") == "source" for check in evidence.values()):
+            return "partial", "source_return", receipt
         if any(check["state"] != "ready" for check in evidence.values()):
-            return "partial", REASON_READINGS_INCOMPLETE, receipt
+            missing = True
+    if missing:
+        return "partial", REASON_READINGS_INCOMPLETE, receipt
     return "ready", None, receipt
 
 

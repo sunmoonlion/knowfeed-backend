@@ -36,6 +36,7 @@ from app.domain.processing_order import (
     ProcessingProgress,
     PublicOriginalRead,
     ReferencesRead,
+    SourceReturn,
 )
 from app.domain.supply.models import SupplyError
 from app.infrastructure.external.knowbase_app import (
@@ -262,6 +263,24 @@ class HttpKnowbase:
         ):
             raise _unknown()
         return grant
+
+    async def source_returns(self, after: int, limit: int) -> list[SourceReturn]:
+        try:
+            body = await self._send(
+                "GET",
+                "/processing/returns",
+                params={"after": str(after), "limit": str(limit)},
+            )
+            rows = TypeAdapter(list[SourceReturn]).validate_python(body)
+        except (httpx.TransportError, ValidationError) as exc:
+            raise _unknown() from exc
+        if len(rows) > limit:
+            raise _unknown()
+        for row in rows:
+            if row.sequence <= after:
+                raise _unknown()
+            after = row.sequence
+        return rows
 
     async def pending_processing(self, limit: int) -> list[ProcessingOrder]:
         body = await self._send(
