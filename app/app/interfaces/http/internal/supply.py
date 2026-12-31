@@ -17,12 +17,13 @@ knowlab（`relation_auth`）：需求单记在那个应用名下，进度只给�
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, status
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from app.application.classification_replica import Pending, check_research
 from app.application.errors.exceptions import AppException
 from app.application.supply.demands import DemandService
 from app.application.supply.directory import MAX_RESULTS, SecurityDirectory
@@ -34,11 +35,16 @@ from app.domain.supply.models import (
     DemandItemIn,
     DescriptionKey,
     SupplyError,
-    query_json,
     refused,
     summarize,
 )
-from app.domain.supply.prematch import FactKeyIn, PrematchRequestV1, PrematchResponseV1
+from app.domain.supply.prematch import (
+    FactKeyIn,
+    PrematchKeyV1,
+    PrematchRequestV1,
+    PrematchResponseV1,
+)
+from app.infrastructure.external.classification_sync import classification_client
 from app.infrastructure.security.relation_auth import (
     ServiceCaller,
     require_supply_demand_service,
@@ -84,22 +90,6 @@ def caller_app(
     return caller.caller
 
 
-class DescriptionKeyIn(BaseModel):
-    """一条描述（SDD 0049）：类型可以是细类或大类；定期报告的期间是报告期，其余是
-    披露时间窗；版本形态进键，事项、行业只缩小范围。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    subject: str | None = Field(default=None, min_length=1, max_length=64)
-    doc_type: str = Field(min_length=1, max_length=32)
-    period_start: date | None = None
-    period_end: date | None = None
-    edition: Literal["full", "summary", "english"] = "full"
-    topics: list[str] = Field(default_factory=list, max_length=12)
-    industry: str | None = Field(default=None, max_length=16)
-    source_query: dict[str, object] | None = None
-
-
 class PrefillIn(BaseModel):
     """给网址时预填的描述（选填）。"""
 
@@ -116,7 +106,7 @@ class DemandItemModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirmation_item: str = Field(min_length=1, max_length=16)
-    key: DescriptionKeyIn | FactKeyIn | None = None
+    key: PrematchKeyV1 | FactKeyIn | None = None
     url: str | None = Field(default=None, max_length=2000)
     follow_links: bool = False
     prefill: PrefillIn | None = None
@@ -230,20 +220,7 @@ def item_in(i: DemandItemModel) -> DemandItemIn:
             readings=tuple(i.readings),
             confirmation_item=i.confirmation_item,
         )
-    key = (
-        DescriptionKey(
-            i.key.subject,
-            i.key.doc_type,
-            i.key.period_start,
-            i.key.period_end,
-            edition=i.key.edition,
-            topics=tuple(i.key.topics),
-            industry=i.key.industry,
-            source_query=query_json(i.key.source_query),
-        )
-        if i.key is not None
-        else None
-    )
+    key = DescriptionKey.from_dict(i.key.model_dump(mode="json")) if i.key else None
     prefill = i.prefill.model_dump(exclude_none=True) if i.prefill else {}
     return DemandItemIn(
         key=key,
@@ -331,7 +308,20 @@ async def prematch(
     service: PreMatch = Depends(get_prematch),
 ):
     """预切合：每项回能不能取（能取 / 取不到 / 网站待审 / 不满足条件）、候选渠道、许可档、
-    预计多久。不问渠道、不看 knowbase，不记任何东西。"""
+    预计多久。不问渠道、不查用户资料。行业条件只对照公开发布版。"""
+    keys = (i.key for i in payload.items if isinstance(i.key, PrematchKeyV1))
+    try:
+        await check_research(classification_client(), keys)
+    except Pending as exc:
+        raise AppException(
+            code="classification_pending",
+            status_code=503,
+            msg="classification unavailable",
+        ) from exc
+    except ValueError as exc:
+        raise AppException(
+            code="classification_changed", status_code=409, msg="classification changed"
+        ) from exc
     answers = await _call(lambda: service.check(app, payload))
     return PrematchResponseV1(items=answers)
 

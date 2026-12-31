@@ -23,6 +23,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.domain.classification import IndustryPin
+
 CONTRACT = "knowfeed-supply-prematch/v1"
 PATH = "/api/internal/v1/supply/prematch"
 RELATION = "supply-demand"
@@ -31,7 +33,7 @@ LicenseV1 = Literal["self", "via_expert", "sale"]
 ReadingV1 = Literal["original", "text", "pages", "table"]
 
 
-class PrematchKeyV1(BaseModel):
+class PrematchKeyV1(IndustryPin):
     """一条描述（SDD 0049），同需求单的描述键。"""
 
     model_config = ConfigDict(extra="forbid")
@@ -42,7 +44,6 @@ class PrematchKeyV1(BaseModel):
     period_end: date | None = None
     edition: Literal["full", "summary", "english"] = "full"
     topics: list[str] = Field(default_factory=list, max_length=12)
-    industry: str | None = Field(default=None, max_length=16)
     source_query: dict[str, object] | None = None
 
 

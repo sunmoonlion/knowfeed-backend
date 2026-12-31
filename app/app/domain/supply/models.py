@@ -211,6 +211,7 @@ class DescriptionKey:
     industry: str | None = None
     source_query: str | None = None
     facts: FactsSpec | None = None
+    classification_revision: int | None = None
 
     def as_dict(self) -> dict[str, object]:
         if self.facts is not None:
@@ -238,6 +239,8 @@ class DescriptionKey:
             out["topics"] = list(self.topics)
         if self.industry is not None:
             out["industry"] = self.industry
+            if self.classification_revision is not None:
+                out["classification_revision"] = self.classification_revision
         if self.source_query is not None:
             out["source_query"] = json.loads(self.source_query)
         return out
@@ -246,6 +249,11 @@ class DescriptionKey:
     def from_dict(data: dict[str, object]) -> DescriptionKey:
         if data.get("kind") == "facts":
             return facts_key(data)
+        revision = data.get("classification_revision")
+        if revision is not None and (
+            type(revision) is not int or revision <= 0 or not data.get("industry")
+        ):
+            raise ValueError("invalid stored classification revision")
         start, end = data.get("period_start"), data.get("period_end")
         topics = data.get("topics") or ()
         return DescriptionKey(
@@ -257,6 +265,7 @@ class DescriptionKey:
             edition=str(data.get("edition") or "full"),
             topics=tuple(str(t) for t in topics),  # type: ignore[union-attr]
             industry=str(data["industry"]) if data.get("industry") else None,
+            classification_revision=revision,
         )
 
     @property
@@ -268,6 +277,11 @@ class DescriptionKey:
         return (
             f"{self.subject}|{self.doc_type}|{self.period_start}|{self.period_end}"
             + extra
+            + (
+                f"|release:{self.classification_revision}"
+                if self.classification_revision
+                else ""
+            )
             + ("|query:" + self.source_query if self.source_query else "")
             + (
                 f"|facts:{','.join(self.facts.codes)}|{self.facts.consolidation}"
