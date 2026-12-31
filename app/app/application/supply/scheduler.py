@@ -2,7 +2,7 @@
 
 - `Scheduler.dispatch`：beat 每几秒排一轮（`tasks/supply_upkeep.py`）。每条渠道一条队列，
   按登记的「同时最多跑几个」补满；先排靠前的档，同档按用户轮流；今天份数用完的渠道这一轮
-  不排。上传资料的加工排在加工队列，同时最多跑 `process_slots` 个。规矩在
+  不排。本人上传或质检补做的加工排在加工队列，同时最多跑 `process_slots` 个。规矩在
   `domain/supply/schedule.py`。
 - `ChannelLimiter.acquire`：插件每问一次渠道之前要一个名额（`infrastructure/supply/
   adapters.py` 的 `LimitedHttp`）。每分钟几次按渠道登记的限速、也按出站地址的全局限速

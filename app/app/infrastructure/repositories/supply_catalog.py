@@ -637,7 +637,7 @@ class SqlCatalogRepository:
                     }
                 )
             if PROCESS_QUEUE in counts:
-                # 加工队列不是渠道（上传资料的加工，SDD 0045 第 3.4 节），一并列出
+                # 加工队列不是渠道（本人上传或质检补做的加工，SDD 0045 第 3.4 节），一并列出
                 queued, running, waiting, failed, done, oldest = counts[PROCESS_QUEUE]
                 rows.append(
                     {

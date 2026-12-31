@@ -1,6 +1,6 @@
 """作业的执行（SDD 0045 第 3.3–3.5 节、第四节）：列 → 取 → 留存 → 交 knowbase → 加工 → 回执；
 给网址：取这一页（和它直接链到的文件）→ 留存 → 交付；订阅的「看新的」、按主题的「搜」；
-上传资料的加工作业：领加工授权 → 读原件 → 加工 → 写回读法。
+本人上传或质检补做的加工作业：领加工授权 → 读原件 → 加工 → 写回读法。
 
 一个取数作业跨用户共享：同一渠道同一描述（或同一网址）只取一次，等它的需求项都挂在上面。
 作业由调度（`scheduler.py`）按渠道、四档、按用户轮流排出去；插件每问一次渠道都经限速。
@@ -1108,7 +1108,7 @@ class JobRunner:
             )
             return "unconfirmed"
 
-    # —— 上传资料的加工作业 ——
+    # —— 本人上传或质检补做的加工作业 ——
 
     async def _run_process(self, job: Job, token: str | None = None) -> str:
         """只有第一次领取能执行。断线、重启或接管时只查原操作号。"""
@@ -1126,7 +1126,7 @@ class JobRunner:
             # 旧作业只有版号，无法推断已派的范围和结果。
             await self._hold_processing(job, attempt, "order_unconfirmed", token)
             return "held"
-        if order.handoff is not None or str(order.operation) != job.id:
+        if str(order.operation) != job.id:
             await self._hold_processing(job, attempt, "operation_mismatch", token)
             return "held"
         if job.attempts > 1:

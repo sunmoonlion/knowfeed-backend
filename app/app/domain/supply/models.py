@@ -630,7 +630,7 @@ class Entry:
 
 # —— 作业 ——
 
-# 取数（列、取、交付、加工）；加工（上传资料的加工，不问渠道，排在加工队列里）；
+# 取数（列、取、交付、加工）；加工（本人上传或质检补做的加工，不问渠道，排在加工队列里）；
 # 看新的（订阅的一轮查看，跨订阅共享发现游标）；搜（按主题找、按主题订阅的一轮）
 JobKind = Literal["fetch", "process", "watch", "search"]
 JobStatus = Literal["queued", "running", "done", "failed", "waiting"]

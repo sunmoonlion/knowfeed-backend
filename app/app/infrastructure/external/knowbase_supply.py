@@ -9,7 +9,7 @@ SCOPE,DISCOVERY_URL,BACKCHANNEL_ENDPOINT}`，读法同 knowbench、knowlab 的
 凭加工授权读原件走另一条关系 `user-data-read`（knowbase 的读接口只认这个 scope；一个服务
 应用只有一个 scope，所以另有一份身份）：`KNOWBASE_USER_DATA_READ_SERVICE_{CLIENT_ID,
 CLIENT_SECRET,SCOPE,DISCOVERY_URL,BACKCHANNEL_ENDPOINT}`，scope `knowbase:user-data-read`
-（`HttpKnowbaseReader`，上传资料的加工用）。
+（`HttpKnowbaseReader`，本人上传或质检补做的加工用）。
 """
 
 from __future__ import annotations

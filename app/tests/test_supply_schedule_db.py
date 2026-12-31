@@ -877,3 +877,24 @@ async def test_processing_handover_uses_locked_attempt_count(db):
     await sql(db, "UPDATE supply_job SET attempts=1")
     assert await w.runner._run_process(stale) == "withdrawn"
     assert w.knowbase.calls == [("check", order.operation)]
+
+
+async def test_assigned_retry_for_a_delivery_reads_only_requested_pages(db):
+    from uuid import uuid4
+
+    w = World(db)
+    w.runner.reader = FakeReader({"m": (PDF, "application/pdf")})
+    w.runner.pdf_pages = CoverPages()
+    order = upload_order("m").model_copy(update={"handoff": uuid4()})
+    w.knowbase.pending = [order]
+    intake = ProcessingIntake(w.knowbase, w.schedule, clock=w.clock)
+    assert await intake.pull() == 1
+    [job] = await w.dispatch()
+    assert await w.runner.run(job) == "done"
+    assert await intake.pull() == 0
+    assert w.knowbase.calls == [
+        ("grant", "alice"),
+        ("pages", 2),
+        ("check", order.operation),
+    ]
+    assert w.knowbase.orders == [order]
