@@ -195,6 +195,8 @@ def _original(row: SupplyOriginal) -> Original:
 
 def _delivery(row: SupplyOriginalDelivery) -> OriginalDelivery:
     return OriginalDelivery(
+        handoff=str(row.handoff) if row.handoff else None,
+        publication=row.publication,
         id=str(row.id),
         original_id=str(row.original_id),
         channel_id=row.channel_id,
@@ -673,8 +675,30 @@ class SqlSupplyRepository:
             [i.id for i in items], "cancelled", at, reason=reason
         )
 
+    async def prior_public_readings(
+        self, original_id: str, material_id: str, version_no: int
+    ) -> set[str] | None:
+        async with self._sessions()() as session:
+            row = await session.scalar(
+                select(SupplyOriginalDelivery)
+                .where(
+                    SupplyOriginalDelivery.zone == "disclosure",
+                    SupplyOriginalDelivery.owner_subject == "public:disclosure",
+                    SupplyOriginalDelivery.source_verified.is_(True),
+                    SupplyOriginalDelivery.original_id == uuid.UUID(original_id),
+                    SupplyOriginalDelivery.knowbase_material_id == material_id,
+                    SupplyOriginalDelivery.knowbase_version_no == version_no,
+                )
+                .order_by(
+                    SupplyOriginalDelivery.delivered_at.desc(),
+                    SupplyOriginalDelivery.id,
+                )
+                .limit(1)
+            )
+            return set(row.readings) if row and row.readings else None
+
     async def delivered_original(
-        self, channel_id: str, channel_doc_id: str
+        self, channel_id: str, channel_doc_id: str, publication: dict[str, object]
     ) -> tuple[Original, OriginalDelivery] | None:
         """这条渠道这一份以前交过 knowbase 的公开原件（只认 disclosure 区，三审第 1 条），
         连同那次交付记录；没交过回 None。"""
@@ -691,6 +715,7 @@ class SqlSupplyRepository:
                         SupplyOriginalDelivery.channel_doc_id == channel_doc_id,
                         SupplyOriginalDelivery.zone == "disclosure",
                         SupplyOriginalDelivery.source_verified.is_(True),
+                        SupplyOriginalDelivery.publication == publication,
                         SupplyOriginalDelivery.owner_subject == "public:disclosure",
                     )
                     .order_by(SupplyOriginalDelivery.delivered_at.desc())
@@ -812,7 +837,11 @@ class SqlSupplyRepository:
             cid = channel_id or row.channel_id
             doc_id = channel_doc_id or row.channel_doc_id
             for d in deliveries or []:
+                if not d.handoff:
+                    raise ValueError("missing handoff")
                 stmt = insert(SupplyOriginalDelivery).values(
+                    handoff=uuid.UUID(d.handoff),
+                    publication=d.publication,
                     id=uuid.UUID(d.id),
                     original_id=row.id,
                     channel_id=d.channel_id or cid,
@@ -824,19 +853,23 @@ class SqlSupplyRepository:
                     readings=sorted(d.readings),
                     delivered_at=d.delivered_at or at,
                 )
-                await session.execute(
+                saved = await session.scalar(
                     stmt.on_conflict_do_update(
-                        constraint="uq_supply_original_delivery",
-                        set_={
-                            "source_verified": True,
-                            "original_id": row.id,
-                            "knowbase_material_id": d.knowbase_material_id,
-                            "knowbase_version_no": d.knowbase_version_no,
-                            "readings": sorted(d.readings),
-                            "delivered_at": d.delivered_at or at,
-                        },
-                    )
+                        constraint="uq_supply_delivery_receipt",
+                        set_={"readings": sorted(d.readings)},
+                        where=(SupplyOriginalDelivery.original_id == row.id)
+                        & (SupplyOriginalDelivery.channel_id == d.channel_id)
+                        & (SupplyOriginalDelivery.channel_doc_id == d.channel_doc_id)
+                        & (SupplyOriginalDelivery.zone == d.zone)
+                        & SupplyOriginalDelivery.publication.is_not_distinct_from(
+                            d.publication
+                        ),
+                    ).returning(SupplyOriginalDelivery.id)
                 )
+                if not saved:
+                    raise SupplyError(
+                        409, "original_review", "check the delivery receipt"
+                    )
 
 
 async def submit_in(

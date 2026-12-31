@@ -47,6 +47,7 @@ from app.application.ports.supply import (
     ObjectStore,
     SupplyRepository,
 )
+from app.application.supply.original_evidence import origin_for, verified_notice
 from app.application.supply.processing import (
     FACTS_VERSION,
     PAGES_VERSION,
@@ -249,6 +250,13 @@ class JobRunner:
             await self._finish(job, attempt, "failed", reason, "failed", token=token)
             return "failed"
         except SupplyError as exc:
+            if exc.code in {"original_review", "original_unknown", "original_changed"}:
+                # Never switch sources, retry the request or debit another channel.
+                await self._end_job(job, "failed", exc.code)
+                await self._finish(
+                    job, attempt, "failed", exc.code, "failed", token=token
+                )
+                return "failed"
             if exc.code.startswith("provider_") and exc.status != 429:
                 await self._end_job(job, "failed", exc.code)
                 await self._finish(
@@ -625,7 +633,7 @@ class JobRunner:
         default_title = url if is_html else _url_title(final or url, disposition_name)
         entry = self._web_entry(channel, url, default_title, default_type)
         got, readings = await self._deliver_content(
-            channel, entry, content, media_type, None, waiting
+            channel, entry, content, media_type, None, waiting, job.id
         )
         parts = {item_id: [part] for item_id, part in got.items()}
         extra: dict[str, object] = {}
@@ -661,7 +669,7 @@ class JobRunner:
                 )
                 linked = self._web_entry(channel, link, link_title, _linked_type(kind))
                 more, _ = await self._deliver_content(
-                    channel, linked, body, kind, None, waiting
+                    channel, linked, body, kind, None, waiting, job.id
                 )
                 for item_id, materials in parts.items():
                     if item_id in more:
@@ -685,14 +693,14 @@ class JobRunner:
         key: DescriptionKey | None,
         waiting: list[tuple[DemandItem, Demand]],
         *,
-        job: Job | None = None,
+        job: Job,
     ) -> tuple[dict[str, dict[str, object]], set[str]]:
         """取一份、留存、交 knowbase、加工；回（各项回执里的这一份，就绪的读法）。"""
-        if channel.zone == "disclosure" and not is_periodic(entry.doc_type):
-            # 窗里的每条公告、问答是一份不变的公开资料（更正另是一条）：交过的不再重取，
-            # 只给新来的需求记引用。为用户采集的每人各得一份，不走这条（三审第 1 条）
+        subject = key.subject if key else entry.subject
+        notice = verified_notice(origin_for(job.id, channel, entry, subject), entry)
+        if notice:
             earlier = await self.repo.delivered_original(
-                entry.channel_id, entry.channel_doc_id
+                entry.channel_id, entry.channel_doc_id, notice
             )
             if earlier is not None and all(
                 set(item.readings) <= (set(earlier[1].readings) | {"original"})
@@ -718,7 +726,6 @@ class JobRunner:
                 )
                 return {i.id: part for i, _ in waiting}, done
         if channel.plugin == "wind-mcp":
-            assert job is not None
             saved = await self.repo.retained_query_response(
                 channel.id, entry.channel_doc_id
             )
@@ -748,7 +755,7 @@ class JobRunner:
         else:
             content, media_type = await self._ask_channel(channel, plugin.fetch(entry))
         return await self._deliver_content(
-            channel, entry, content, media_type, key, waiting
+            channel, entry, content, media_type, key, waiting, job.id
         )
 
     async def _deliver_content(
@@ -759,6 +766,7 @@ class JobRunner:
         media_type: str,
         key: DescriptionKey | None,
         waiting: list[tuple[DemandItem, Demand]],
+        job_id: str,
     ) -> tuple[dict[str, dict[str, object]], set[str]]:
         """按渠道审核定的「区」交 knowbase（0045 第 3.5 节、0043 第 2.1、2.4 节）：
         - 法定披露（`disclosure`）：进公开原件层，描述按渠道给的（目录的条目、渠道配置），
@@ -770,6 +778,10 @@ class JobRunner:
         if not waiting:
             return {}, set()
         original = await self._keep(entry, content, media_type)
+        origin = origin_for(
+            job_id, channel, entry, key.subject if key else entry.subject
+        )
+        notice = verified_notice(origin, entry)
         name = _file_name(entry, media_type)
         facts = (
             key is not None
@@ -782,10 +794,8 @@ class JobRunner:
             subject = key.subject if key is not None else entry.subject
             if not subject:
                 raise SupplyError(422, REASON_SUBJECT_REQUIRED, "no subject to file")
-            earlier_pub = await self.repo.delivered_original(
-                entry.channel_id, entry.channel_doc_id
-            )
             delivered = await self.knowbase.deliver_public(
+                origin=origin,
                 channel=entry.channel_id,
                 channel_doc_id=entry.channel_doc_id,
                 name=name,
@@ -805,14 +815,13 @@ class JobRunner:
             version_no = int(delivered["version_no"])
             created = bool(delivered.get("created"))
             done = {"original"}
-            recorded: set[str] | None = None
-            if (
-                earlier_pub is not None
-                and earlier_pub[1].knowbase_material_id == material_id
-                and earlier_pub[1].knowbase_version_no == version_no
-                and earlier_pub[1].readings
-            ):
-                recorded = set(earlier_pub[1].readings)
+            recorded = (
+                None
+                if created
+                else await self.repo.prior_public_readings(
+                    original.id, material_id, version_no
+                )
+            )
             done |= recorded or set()
             requested = {reading for item, _ in waiting for reading in item.readings}
             missing = requested - done
@@ -861,6 +870,8 @@ class JobRunner:
                 now + RETENTION,
                 [
                     OriginalDelivery(
+                        handoff=str(origin.handoff),
+                        publication=notice,
                         id=self.new_id(),
                         original_id=original.id,
                         channel_id=entry.channel_id,
@@ -879,6 +890,7 @@ class JobRunner:
             return {i.id: part for i, _ in waiting}, done
 
         answered = await self.knowbase.deliver_collected(
+            origin=origin,
             channel=entry.channel_id,
             channel_doc_id=entry.channel_doc_id,
             name=name,
@@ -983,17 +995,19 @@ class JobRunner:
                 await self._release(grant)
 
         deliveries: list[OriginalDelivery] = []
-        seen_owners: set[str] = set()
+        seen_copies: set[str] = set()
         for a in materials.values():
             amid = str(a.get("material_id") or "")
             avno = int(a.get("version_no") or 1)
             aowner = str(a.get("subject") or "")
-            if not amid or not aowner or aowner in seen_owners:
+            if not amid or not aowner or amid in seen_copies:
                 continue
-            seen_owners.add(aowner)
+            seen_copies.add(amid)
             rset = copy_readings.get(amid, processed_done)
             deliveries.append(
                 OriginalDelivery(
+                    handoff=str(origin.handoff),
+                    publication=notice,
                     id=self.new_id(),
                     original_id=original.id,
                     channel_id=entry.channel_id,

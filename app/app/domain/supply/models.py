@@ -576,6 +576,8 @@ class Entry:
     subject: str | None = None  # 订阅源、网页的主体（渠道登记写的，或用户预填的）
 
     source_query: str | None = None
+    publication: str | None = None
+    predecessor: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         """进作业的载荷、订阅的发现记录（订阅每轮已知条目，作业不必再「列」）。"""
@@ -589,6 +591,8 @@ class Entry:
             else None,
             "revised": self.revised,
             "announcement_id": self.announcement_id,
+            "publication": self.publication,
+            "predecessor": self.predecessor,
             "doc_type": self.doc_type,
             "edition": self.edition,
             "topics": list(self.topics),
@@ -606,6 +610,8 @@ class Entry:
         topics = data.get("topics") or ()
         return Entry(
             source_query=query_json(data.get("source_query")),
+            publication=str(data["publication"]) if data.get("publication") else None,
+            predecessor=str(data["predecessor"]) if data.get("predecessor") else None,
             channel_id=str(data["channel_id"]),
             channel_doc_id=str(data["channel_doc_id"]),
             title=str(data.get("title") or ""),
@@ -680,3 +686,5 @@ class OriginalDelivery:
     knowbase_version_no: int
     readings: tuple[str, ...]
     delivered_at: datetime
+    handoff: str | None
+    publication: dict[str, object] | None

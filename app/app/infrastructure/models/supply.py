@@ -340,8 +340,12 @@ class SupplyOriginal(Base):
 
 
 class SupplyOriginalDelivery(Base):
-    """原文交付记录（0022 起，三审第 1 条）：按（渠道，文档编号，区，归属）单记，不跨区共用。"""
+    """逐次保存已核交接，历史行无原发布依据时不得直接复用。"""
 
+    handoff: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    publication: Mapped[dict[str, object] | None] = mapped_column(
+        JSONB(none_as_null=True)
+    )
     __tablename__ = "supply_original_delivery"
 
     source_verified: Mapped[bool] = mapped_column(
@@ -371,11 +375,15 @@ class SupplyOriginalDelivery(Base):
             name="ck_supply_original_delivery_zone",
         ),
         UniqueConstraint(
-            "channel_id",
-            "channel_doc_id",
-            "zone",
+            "handoff",
             "owner_subject",
-            name="uq_supply_original_delivery",
+            "knowbase_material_id",
+            "knowbase_version_no",
+            name="uq_supply_delivery_receipt",
+        ),
+        CheckConstraint(
+            "publication IS NULL OR handoff IS NOT NULL",
+            name="ck_supply_delivery_proof",
         ),
     )
 

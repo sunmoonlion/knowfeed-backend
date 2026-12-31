@@ -226,13 +226,14 @@ class CninfoCatalog:
         if edition != key.edition:
             return None
         code = (key.subject or "").split(".")[0]
-        # 同一份报告的更正版是同一份资料的新版本：编号按报告，不按公告
+        # 渠道定位按报告，实际修订与更正关系另核原公告。
         doc_id = f"{code}:{key.doc_type}:{year}"
         if edition != "full":
             doc_id += f":{edition}"
         return Entry(
             channel_id=CHANNEL_ID,
             channel_doc_id=doc_id,
+            publication=f"{key.doc_type}:{year}",
             title=title,
             url=f"{_STATIC}/{adjunct}",
             disclosed_on=disclosed,

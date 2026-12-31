@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 from datetime import date, datetime
+from uuid import UUID
 
 import httpx
 import pytest
@@ -17,6 +18,7 @@ from app.application.supply.cninfo import CninfoCatalog
 from app.application.supply.cninfo_irm import CninfoIrmCatalog
 from app.application.supply.watch import recent_periods, watch_catalog
 from app.application.supply.web import WebSite, feed_items, links_in
+from app.domain.original_evidence import Origin
 from app.domain.supply.catalog import normalize_url, web_doc_id
 from app.domain.supply.models import (
     Channel,
@@ -352,6 +354,9 @@ def test_subscription_and_search_limits():
 
 
 class ListingCatalog:
+    async def fetch(self, entry: Entry) -> tuple[bytes, str]:
+        raise AssertionError("catalog listing must not download originals")
+
     def __init__(self) -> None:
         self.keys: list[DescriptionKey] = []
 
@@ -595,7 +600,7 @@ async def test_knowbase_supply_checks_a_subscription_and_sends_a_collected_origi
 
     kb = HttpKnowbase(
         base_url="https://knowbase.internal/api/internal/v2/user-data",
-        tokens=Tokens(),  # type: ignore[arg-type]
+        tokens=Tokens(),
         timeout_seconds=5,
         transport=httpx.MockTransport(handler),
     )
@@ -604,6 +609,7 @@ async def test_knowbase_supply_checks_a_subscription_and_sends_a_collected_origi
     assert seen[-1].url.params["subject"] == "alice"
     # 为用户采集：查询参数写渠道、许可档，multipart 里是原件与各受益人（各自的预填）
     answered = await kb.deliver_collected(
+        origin=Origin(handoff=UUID(int=1), kind="response", evidence="request-1"),
         channel="site-www-stats-gov-cn",
         channel_doc_id="url:abc",
         name="公报.html",
@@ -641,16 +647,24 @@ async def test_page_work_runs_off_the_event_loop():
             threads.append(threading.get_ident())
             return [(1, "x")]
 
-    class Knowbase:
-        async def write_pages(self, grant, version, pages):
-            return {}
+    from unittest.mock import create_autospec
 
+    from app.application.ports.supply import Knowbase, ObjectStore, SupplyRepository
+    from app.application.supply.processing import PdfWords
+
+    target = create_autospec(Knowbase, instance=True, spec_set=True)
     runner = JobRunner(
-        None, lambda c: None, Knowbase(), None, pdf_pages=Pages(), pdf_words=None
-    )  # type: ignore[arg-type]
+        create_autospec(SupplyRepository, instance=True),
+        lambda c: None,
+        target,
+        create_autospec(ObjectStore, instance=True),
+        pdf_pages=Pages(),
+        pdf_words=create_autospec(PdfWords, instance=True),
+    )
     assert await runner._write_pages("g", "m", b"%PDF-1.7") == [
         {"page": 1, "text": "x"}
     ]
+    target.write_pages.assert_awaited_once()
     assert threads and threads[0] != threading.get_ident()
 
 
@@ -663,12 +677,13 @@ async def test_collected_originals_wait_for_knowbase_and_never_go_public():
 
     kb = HttpKnowbase(
         base_url="https://knowbase.internal/api/internal/v2/user-data",
-        tokens=Tokens(),  # type: ignore[arg-type]
+        tokens=Tokens(),
         timeout_seconds=5,
         transport=httpx.MockTransport(handler),
     )
     with pytest.raises(SupplyError) as caught:
         await kb.deliver_collected(
+            origin=Origin(handoff=UUID(int=1), kind="response", evidence="request-1"),
             channel="c",
             channel_doc_id="url:x",
             name="a.html",

@@ -8,12 +8,14 @@ import os
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from uuid import UUID
 
 import httpx
 import pytest
 from jsonschema import Draft202012Validator
 
 from app.application.supply.processing import FACTS_VERSION, StatementFacts, _one
+from app.domain.original_evidence import Origin
 from app.domain.securities.report_statements import ExtractedRow, ExtractedStatement
 from app.domain.supply.models import Reference
 from app.infrastructure.external.knowbase_supply import HttpKnowbase
@@ -37,6 +39,12 @@ def validator(model: str) -> Draft202012Validator:
     assert hashlib.sha256(path.read_bytes()).hexdigest() == lock["sha256"]
     schema = json.loads(path.read_text())
     return Draft202012Validator({**schema, "$ref": f"#/$defs/{model}"})
+
+
+def raw_index(row: dict[str, object]) -> int:
+    source = row["derived_from"]
+    assert isinstance(source, list) and source and type(source[0]) is int
+    return source[0]
 
 
 class Token:
@@ -67,6 +75,9 @@ async def test_collected_receipt_keeps_partial_readings_and_version_references()
 
     async def receive(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith("/service/collected-originals")
+        assert Origin.model_validate_json(
+            request.headers["X-SunMoon-Origin"]
+        ).handoff == UUID(int=1)
         return httpx.Response(201, json=[receipt])
 
     client = HttpKnowbase(
@@ -76,6 +87,7 @@ async def test_collected_receipt_keeps_partial_readings_and_version_references()
         transport=httpx.MockTransport(receive),
     )
     got = await client.deliver_collected(
+        origin=Origin(handoff=UUID(int=1), kind="response", evidence="request-1"),
         channel="synthetic",
         channel_doc_id="document-1",
         name="sample.txt",
@@ -117,12 +129,13 @@ async def test_empty_pdf_labels_do_not_reject_valid_facts_or_shift_provenance():
     ]
     assert len(facts.raw) == len(facts.standard) == 4
     for fact in facts.standard:
-        raw = facts.raw[fact["derived_from"][0]]
+        raw = facts.raw[raw_index(fact)]
         assert (raw["page"], raw["period_end"], raw["value"]) == (
             fact["page"],
             fact["period_end"],
             fact["value"],
         )
+        assert isinstance(fact["code"], str)
         assert (
             raw["label"]
             == {"IS.REVENUE": "营业收入", "IS.COST": "营业成本"}[fact["code"]]
@@ -228,7 +241,7 @@ def test_numeric_line_uses_uniquely_matched_adjacent_source_label():
     assert {r["code"] for r in facts.standard} == {"IS.NET_PROFIT_PARENT"}
     assert [r["value"] for r in facts.standard] == ["42", "40"]
     for standard in facts.standard:
-        raw = facts.raw[standard["derived_from"][0]]
+        raw = facts.raw[raw_index(standard)]
         assert raw["row_no"] == 2 and raw["page"] == 4
     validator("FactsIn").validate(
         {
@@ -304,7 +317,7 @@ def test_q1_wrapped_parent_equity_does_not_consume_total_equity(
             f"{year - 1}-12-31",
         ]
         for r in found:
-            raw = facts.raw[r["derived_from"][0]]
+            raw = facts.raw[raw_index(r)]
             assert raw["label"] == label
             assert raw["page"] == page and raw["row_no"] == row_no
             assert raw["value"] == r["value"]

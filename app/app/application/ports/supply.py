@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
 
+from app.domain.original_evidence import Origin
 from app.domain.supply.catalog import ChannelEvent, Trial
 from app.domain.supply.models import (
     Channel,
@@ -88,8 +89,12 @@ class SupplyRepository(Protocol):
         """取不到换下一个渠道：（需求项，下一个渠道的作业，试过的渠道，上一条为什么没取到）。"""
         ...
 
+    async def prior_public_readings(
+        self, original_id: str, material_id: str, version_no: int
+    ) -> set[str] | None: ...
+
     async def delivered_original(
-        self, channel_id: str, channel_doc_id: str
+        self, channel_id: str, channel_doc_id: str, publication: dict[str, object]
     ) -> tuple[Original, OriginalDelivery] | None: ...
 
     async def hold_job(self, job_id: str, *, token: str | None = None) -> bool:
@@ -388,6 +393,7 @@ class Knowbase(Protocol):
         self,
         *,
         channel: str,
+        origin: Origin,
         channel_doc_id: str,
         name: str,
         content: bytes,
@@ -408,6 +414,7 @@ class Knowbase(Protocol):
         self,
         *,
         channel: str,
+        origin: Origin,
         channel_doc_id: str,
         name: str,
         content: bytes,

@@ -6,12 +6,15 @@ knowbase 那边的路由：`user_library_routes.py`（公开原件、引用）�
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import date
+from uuid import UUID
 
 import httpx
 import pytest
 
+from app.domain.original_evidence import Origin
 from app.domain.supply.models import DescriptionKey, SupplyError
 from app.infrastructure.external.knowbase_supply import HttpKnowbase
 
@@ -33,7 +36,7 @@ def client(handler) -> tuple[HttpKnowbase, list[httpx.Request]]:
     return (
         HttpKnowbase(
             "http://knowbase/api/internal/v2/user-data",
-            Tokens(),  # type: ignore[arg-type]
+            Tokens(),
             5,
             transport=httpx.MockTransport(record),
         ),
@@ -46,7 +49,7 @@ async def test_requests_follow_the_knowbase_endpoints():
         "/service/public-originals": {
             "material_id": "m-1",
             "version_no": 1,
-            "sha256": "a" * 64,
+            "sha256": hashlib.sha256(b"%PDF-1.7").hexdigest(),
             "created": True,
         },
         "/service/public-originals/m-1/references": {"recorded": 2},
@@ -59,6 +62,14 @@ async def test_requests_follow_the_knowbase_endpoints():
 
     kb, seen = client(handler)
     made = await kb.deliver_public(
+        origin=Origin(
+            handoff=UUID(int=2),
+            kind="periodic",
+            issuer="000858.SZ",
+            publication="1",
+            revision="1",
+            evidence="archive-2",
+        ),
         channel="cninfo",
         channel_doc_id="000858:annual_report:2025",
         name="五粮液2025年年度报告.pdf",
@@ -74,6 +85,10 @@ async def test_requests_follow_the_knowbase_endpoints():
     )
     assert made["created"] is True
     deliver = seen[0]
+    assert (
+        Origin.model_validate_json(deliver.headers["X-SunMoon-Origin"]).kind
+        == "periodic"
+    )
     assert deliver.method == "POST" and deliver.content == b"%PDF-1.7"
     assert dict(deliver.url.params) == {
         "channel": "cninfo",
@@ -89,6 +104,14 @@ async def test_requests_follow_the_knowbase_endpoints():
     }
     # 公告：不带报告期，事项一项一个参数（knowbase 收 topics 列表）
     await kb.deliver_public(
+        origin=Origin(
+            handoff=UUID(int=3),
+            kind="publication",
+            issuer="000858.SZ",
+            publication="2",
+            revision="2",
+            evidence="archive-3",
+        ),
         channel="cninfo",
         channel_doc_id="000858:announcement:1",
         name="回购.pdf",
@@ -203,7 +226,7 @@ async def test_the_reader_reads_content_by_grant_and_releases_it():
 
     reader = HttpKnowbaseReader(
         "http://knowbase/api/internal/v2/user-data",
-        Tokens(),  # type: ignore[arg-type]
+        Tokens(),
         5,
         transport=httpx.MockTransport(handler),
     )
@@ -240,3 +263,99 @@ async def test_subscription_read_requires_the_requested_consent(bad):
 
     kb, _ = client(lambda r: httpx.Response(200, json=valid))
     assert await kb.check_subscription("sub-1", 1, "owner") == valid
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "dropped",
+        "unavailable",
+        "malformed",
+        "conflict",
+        "partial",
+        "foreign",
+        "duplicate",
+        "invalid",
+    ],
+)
+async def test_unknown_receipt_cannot_be_resubmitted(outcome):
+    def receive(req):
+        if outcome == "dropped":
+            raise httpx.ReadError("lost", request=req)
+        if outcome == "unavailable":
+            return httpx.Response(503)
+        if outcome == "conflict":
+            return httpx.Response(409, json={"code": "original_review"})
+        sample = dict(
+            subject="alice",
+            item_ref="line-1",
+            material_id="m1",
+            version_no=1,
+            created=True,
+        )
+        if outcome == "partial":
+            return httpx.Response(201, json=[])
+        if outcome == "foreign":
+            return httpx.Response(201, json=[dict(sample, subject="bob")])
+        if outcome == "duplicate":
+            return httpx.Response(201, json=[sample, sample])
+        if outcome == "invalid":
+            return httpx.Response(201, json=[dict(sample, version_no=True)])
+        return httpx.Response(201, json={"other": 1})
+
+    kb, seen = client(receive)
+    with pytest.raises(SupplyError) as err:
+        await kb.deliver_collected(
+            origin=Origin(handoff=UUID(int=1), kind="response", evidence="request"),
+            channel="sample",
+            channel_doc_id="receipt-1",
+            name="sample.csv",
+            content=b"a,b",
+            license="self",
+            source_url="https://example.test/a",
+            beneficiaries=[{"subject": "alice", "item_ref": "line-1"}],
+        )
+    assert len(seen) == 1
+    assert err.value.status == 409
+    assert err.value.code == (
+        "original_review" if outcome == "conflict" else "original_unknown"
+    )
+
+
+async def test_public_receipt_for_other_bytes_never_advances_processing():
+    kb, seen = client(
+        lambda _: httpx.Response(
+            201,
+            json={
+                "material_id": "other-original",
+                "version_no": 1,
+                "created": True,
+                "sha256": "b" * 64,
+            },
+        )
+    )
+    with pytest.raises(SupplyError) as err:
+        await kb.deliver_public(
+            origin=Origin(
+                handoff=UUID(int=4),
+                kind="periodic",
+                issuer="demo",
+                publication="annual",
+                revision="1",
+                evidence="sample",
+            ),
+            channel="sample",
+            channel_doc_id="report",
+            name="test.csv",
+            content=b"a,b",
+            subject=KEY.subject,
+            doc_type=KEY.doc_type,
+            period_start=KEY.period_start,
+            period_end=KEY.period_end,
+            edition="full",
+            topics=(),
+            disclosed_on="2026-04-25",
+            source_url="https://example.test/archive",
+        )
+    assert len(seen) == 1
+    assert err.value.code == "original_unknown"

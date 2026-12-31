@@ -14,17 +14,19 @@ CLIENT_SECRET,SCOPE,DISCOVERY_URL,BACKCHANNEL_ENDPOINT}`，scope `knowbase:user-
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
-from typing import Any
+from typing import Any, Protocol, TypeGuard
 from urllib.parse import quote, urlsplit
 
 import httpx
 
+from app.domain.original_evidence import Origin
 from app.domain.supply.models import REASON_AWAITING_KNOWBASE, SupplyError
 from app.infrastructure.external.knowbase_app import (
     KnowbaseAppNotConfiguredError,
@@ -38,10 +40,29 @@ SUPPLY_PATH = "/api/internal/v2/user-data"
 PUBLIC_OWNER = "public:disclosure"
 
 
+def _receipt(row: object) -> TypeGuard[dict[str, Any]]:
+    return (
+        isinstance(row, dict)
+        and isinstance(row.get("material_id"), str)
+        and bool(row["material_id"].strip())
+        and type(row.get("version_no")) is int
+        and row["version_no"] > 0
+        and type(row.get("created")) is bool
+    )
+
+
+def _unknown() -> SupplyError:
+    return SupplyError(409, "original_unknown", "check the original handoff")
+
+
+class SupplyToken(Protocol):
+    async def get_token(self) -> str: ...
+
+
 @dataclass
 class HttpKnowbase:
     base_url: str
-    tokens: ServiceTokenProvider
+    tokens: SupplyToken
     timeout_seconds: float
     transport: httpx.AsyncBaseTransport | None = None  # 测试换成记录请求的
 
@@ -58,6 +79,7 @@ class HttpKnowbase:
         self,
         *,
         channel: str,
+        origin: Origin,
         channel_doc_id: str,
         name: str,
         content: bytes,
@@ -82,8 +104,8 @@ class HttpKnowbase:
             data["default_description"] = json.dumps(
                 default_description, ensure_ascii=False
             )
-        body = await self._send(
-            "POST",
+        body = await self._deliver(
+            origin,
             "/service/collected-originals",
             params=[
                 ("channel", channel),
@@ -95,8 +117,25 @@ class HttpKnowbase:
             files={"file": (name, content, "application/octet-stream")},
             data=data,
         )
-        found = body if isinstance(body, list) else []
-        return [dict(b) for b in found if isinstance(b, dict)]
+        # A response to a multi-user handoff must account for every request
+        # exactly once before even one beneficiary may proceed to processing.
+        expected = {(b["subject"], b["item_ref"]) for b in beneficiaries}
+        if not expected or not isinstance(body, list) or len(body) != len(expected):
+            raise _unknown()
+        receipts: list[dict[str, Any]] = []
+        for row in body:
+            if not _receipt(row):
+                raise _unknown()
+            owner, ref = row.get("subject"), row.get("item_ref")
+            if (
+                not isinstance(owner, str)
+                or not isinstance(ref, str)
+                or (owner, ref) not in expected
+            ):
+                raise _unknown()
+            expected.remove((owner, ref))
+            receipts.append(row)
+        return receipts
 
     async def check_subscription(
         self, subscription_id: str, revision: int, subject: str
@@ -136,6 +175,7 @@ class HttpKnowbase:
         self,
         *,
         channel: str,
+        origin: Origin,
         channel_doc_id: str,
         name: str,
         content: bytes,
@@ -169,9 +209,15 @@ class HttpKnowbase:
                 params.append((field, value.isoformat()))
         if disclosed_on:
             params.append(("disclosed_on", disclosed_on))
-        return await self._call(
-            "POST", "/service/public-originals", params=params, content=content
+        body = await self._deliver(
+            origin, "/service/public-originals", params=params, content=content
         )
+        if (
+            not _receipt(body)
+            or body.get("sha256") != hashlib.sha256(content).hexdigest()
+        ):
+            raise _unknown()
+        return body
 
     async def add_references(
         self, material_id: str, version_no: int, references: Sequence[tuple[str, str]]
@@ -295,6 +341,33 @@ class HttpKnowbase:
         body = await self._send(method, path, params=params)
         return body if isinstance(body, list) else []
 
+    async def _deliver(
+        self,
+        origin: Origin,
+        path: str,
+        *,
+        params: list[tuple[str, str]],
+        content: bytes | None = None,
+        files: dict[str, tuple[str, bytes, str]] | None = None,
+        data: dict[str, str] | None = None,
+    ) -> object:
+        try:
+            return await self._send(
+                "POST",
+                path,
+                params=params,
+                content=content,
+                files=files,
+                data=data,
+                origin=origin,
+            )
+        except httpx.TransportError:
+            raise _unknown() from None
+        except SupplyError as exc:
+            if exc.status >= 500:
+                raise _unknown() from None
+            raise
+
     async def _send(
         self,
         method: str,
@@ -305,6 +378,7 @@ class HttpKnowbase:
         content: bytes | None = None,
         files: dict[str, Any] | None = None,
         data: dict[str, str] | None = None,
+        origin: Origin | None = None,
     ) -> Any:
         token = await self.tokens.get_token()
         async with httpx.AsyncClient(
@@ -321,6 +395,7 @@ class HttpKnowbase:
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Accept": "application/json",
+                    **(origin.header() if origin else {}),
                 },
             )
         try:
@@ -345,7 +420,7 @@ class HttpKnowbaseReader:
     """凭加工授权读原件、用完交还（关系 `user-data-read`）。"""
 
     base_url: str
-    tokens: ServiceTokenProvider
+    tokens: SupplyToken
     timeout_seconds: float
     transport: httpx.AsyncBaseTransport | None = None
 
