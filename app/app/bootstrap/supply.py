@@ -292,7 +292,7 @@ def _plugins(
 
 
 def _reader() -> HttpKnowbaseReader | None:
-    """凭授权读原件的关系没配时不读：上传资料的加工作业照实失败（`reader_not_configured`）。"""
+    """凭授权读原件的关系没配时不读：上传资料等待读取关系恢复后首次领权（`reader_not_configured`）。"""
     return get_knowbase_reader() if read_relation() is not None else None
 
 

@@ -26,6 +26,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.domain.processing_order import ProcessingOrder
 from app.domain.supply.models import REASON_NO_ONE_WAITING
 from app.domain.supply.schedule import (
     ATTEMPT_LIMIT,
@@ -160,36 +161,26 @@ class SqlScheduleRepository:
             return await _fetched_today(session, now)
 
     async def add_process_jobs(
-        self, pending: list[tuple[str, str, int]], now: datetime
+        self, pending: list[ProcessingOrder], now: datetime
     ) -> int:
-        """knowbase 待加工清单里的每一版建一个加工作业（第 ④ 档）；同一版已有没办完的
-        就不再建。回新建了几个。"""
+        """原操作号也是作业号。过期清单不能在办结后重建作业。"""
         made = 0
         async with self._sessions()() as session, session.begin():
-            for owner, material_id, version_no in pending:
-                dedup = f"process:{material_id}:{version_no}"
+            for order in sorted(pending, key=lambda o: o.operation):
                 inserted = await session.scalar(
                     insert(SupplyJob)
                     .values(
-                        id=uuid.uuid4(),
+                        id=order.operation,
                         kind="process",
                         channel_id=PROCESS_QUEUE,
-                        dedup_key=dedup,
-                        payload={
-                            "owner": owner,
-                            "material_id": material_id,
-                            "version_no": version_no,
-                        },
+                        dedup_key=f"reading:{order.operation}",
+                        payload=order.model_dump(mode="json"),
                         status="queued",
                         tier=TIER_BACKGROUND,
                         attempts=0,
                         created_at=now,
                     )
-                    .on_conflict_do_nothing(
-                        index_elements=["dedup_key"],
-                        # 与部分唯一索引 uq_supply_job_open 的条件逐字一致才认得出
-                        index_where=text("status IN ('queued', 'running', 'waiting')"),
-                    )
+                    .on_conflict_do_nothing()
                     .returning(SupplyJob.id)
                 )
                 made += inserted is not None

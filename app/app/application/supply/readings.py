@@ -22,8 +22,6 @@ from datetime import date
 from app.domain.securities.models import InvalidSecurityCode, SecurityCode
 from app.domain.supply.models import DescriptionKey
 
-TEXT_VERSION = "text-1"
-PDF_TEXT_VERSION = "pdf-text-1"
 MAX_TITLE = 500
 MAX_TEXT_BYTES = 20 * 1024 * 1024
 
@@ -74,7 +72,7 @@ def text_reading(
         raise ValueError("too large for a text reading")
     if form == "html":
         reading = _from_html(content)
-    elif form == "text":
+    elif form == "text" or media_type.partition(";")[0].strip().lower() == "text/csv":
         reading = _from_text(
             content,
             markdown=media_type.partition(";")[0].strip().lower() == "text/markdown",

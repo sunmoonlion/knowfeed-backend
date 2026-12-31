@@ -8,6 +8,7 @@ from datetime import date, datetime
 from typing import Any, Protocol
 
 from app.domain.original_evidence import Origin
+from app.domain.processing_order import ProcessingOrder
 from app.domain.supply.catalog import ChannelEvent, Trial
 from app.domain.supply.models import (
     Channel,
@@ -216,7 +217,7 @@ class ScheduleRepository(Protocol):
     async def fetched_today(self, now: datetime) -> dict[str, int]: ...
 
     async def add_process_jobs(
-        self, pending: list[tuple[str, str, int]], now: datetime
+        self, pending: list[ProcessingOrder], now: datetime
     ) -> int: ...
 
     async def prune_requests(self, before: datetime) -> int: ...
@@ -437,14 +438,19 @@ class Knowbase(Protocol):
     ) -> int: ...
 
     async def processing_grant(
-        self, material_id: str, version_no: int, *, owner: str = ...
+        self,
+        material_id: str,
+        version_no: int,
+        *,
+        order: ProcessingOrder | None = None,
+        owner: str = ...,
     ) -> str:
         """领一条加工授权：公开原件的所有者是 `public:disclosure`，上传的是本人。"""
         ...
 
-    async def pending_processing(self, limit: int) -> list[tuple[str, str, int]]:
-        """knowbase 的待加工清单：（所有者，资料，版本）。"""
-        ...
+    async def pending_processing(self, limit: int) -> list[ProcessingOrder]: ...
+
+    async def processing_progress(self, order: ProcessingOrder) -> str: ...
 
     async def write_text(
         self,

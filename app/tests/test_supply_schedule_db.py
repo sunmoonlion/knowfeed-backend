@@ -14,7 +14,7 @@ import pytest
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 from test_supply_catalog_db import REG, Desk
-from test_supply_db import KEY, PDF, FakeCatalog, World, refused
+from test_supply_db import KEY, PDF, FakeCatalog, World, refused, upload_order
 
 from app.application.supply.matching import PreMatch
 from app.application.supply.scheduler import ChannelLimiter, ProcessingIntake
@@ -591,9 +591,9 @@ async def test_uploaded_materials_are_pulled_queued_processed_and_written_back(d
     w.runner.reader = reader
     w.runner.pdf_pages = CoverPages()
     w.knowbase.pending = [
-        ("alice", "m-pdf", 1),
-        ("bob", "m-md", 2),
-        ("bob", "m-csv", 1),
+        upload_order("m-pdf"),
+        upload_order("m-md", "text", "text-1", "bob", 2),
+        upload_order("m-csv", "text", "text-1", "bob"),
     ]
     intake = ProcessingIntake(w.knowbase, w.schedule, clock=w.clock)
     assert await intake.pull() == 3
@@ -616,14 +616,15 @@ async def test_uploaded_materials_are_pulled_queued_processed_and_written_back(d
 
     calls = w.knowbase.calls
     assert ("grant", "alice") in calls and ("grant", "bob") in calls
-    # PDF：按页文字，封面认出是年报全文，抽三张表
+    # 封面能认出是年报全文，申请按页也不能顺带抽表。
     assert ("pages", 2) in calls
-    assert any(kind == "facts" for kind, _ in calls)
+    assert not any(kind == "facts" for kind, _ in calls)
     # Markdown：正文，头一个一级标题当标题
-    text = next(v for k, v in calls if k == "text")
-    assert text[1] == "调研纪要" and "工厂" in text[0]
-    # CSV：表格整理还没有写回格式，照实记没成
-    assert ("failed", "table") in calls
+    texts = [v for k, v in calls if k == "text"]
+    assert any(t[1] == "调研纪要" and "工厂" in t[0] for t in texts)
+    assert any("a,b" in t[0] for t in texts)
+    assert not any(kind == "failed" for kind, _ in calls)
+    assert await intake.pull() == 0
     assert len(reader.released) == 3
     statuses = await sql(
         db, "SELECT string_agg(status, ',') FROM supply_job WHERE kind = 'process'"
@@ -631,9 +632,9 @@ async def test_uploaded_materials_are_pulled_queued_processed_and_written_back(d
     assert statuses == "done,done,done"
 
 
-async def test_processing_without_the_read_relation_retries_then_fails(db):
+async def test_processing_waits_for_reader_before_claim(db):
     w = World(db)
-    w.knowbase.pending = [("alice", "m-1", 1)]
+    w.knowbase.pending = [upload_order("m-1")]
     await ProcessingIntake(w.knowbase, w.schedule, clock=w.clock).pull()
     [job_id] = await w.dispatch()
     assert await w.runner.run(job_id) == "retry"
@@ -800,3 +801,79 @@ async def test_user_after_two_hundred_older_jobs_gets_a_turn(db):
         )
         == 2
     )
+
+
+async def test_upload_table_alone_and_explicit_failure_have_their_own_receipt(db):
+    w = World(db)
+    w.runner.reader = FakeReader({"m": (PDF, "application/pdf")})
+    w.runner.pdf_pages = CoverPages()
+    w.knowbase.pending = [upload_order("m", "table", "periodic-statements-4")]
+    intake = ProcessingIntake(w.knowbase, w.schedule, clock=w.clock)
+    assert await intake.pull() == 1
+    [job] = await w.dispatch()
+    assert await w.runner.run(job) == "done"
+    assert [kind for kind, _ in w.knowbase.calls] == ["grant", "facts", "check"]
+    w.runner.pdf_pages = type("Unreadable", (), {"text_pages": lambda self, pdf: []})()
+    w.knowbase.pending = [upload_order("m", "pages")]
+    w.knowbase.progress = "failed"
+    assert await intake.pull() == 1
+    [job] = await w.dispatch()
+    assert await w.runner.run(job) == "failed"
+    assert ("failed", "pages") in w.knowbase.calls
+    assert ("failed", "text") not in w.knowbase.calls
+
+
+async def test_lost_page_receipt_and_worker_restart_only_check_the_operation(db):
+    w = World(db)
+    w.runner.reader = FakeReader({"m": (PDF, "application/pdf")})
+    w.runner.pdf_pages = CoverPages()
+    order = upload_order("m")
+    w.knowbase.pending = [order]
+    w.knowbase.progress = "unconfirmed"
+
+    async def lost(*args):
+        w.knowbase.calls.append(("pages", 2))
+        raise TimeoutError
+
+    w.knowbase.write_pages = lost
+    await ProcessingIntake(w.knowbase, w.schedule, clock=w.clock).pull()
+    [job] = await w.dispatch()
+    assert await w.runner.run(job) == "retry"
+    w.knowbase.progress = "ready"
+    assert await w.runner.run(job) == "done"
+    assert w.knowbase.calls == [
+        ("grant", "alice"),
+        ("pages", 2),
+        ("check", order.operation),
+        ("check", order.operation),
+    ]
+    assert await sql(db, "SELECT last_error FROM supply_job") is None
+
+
+async def test_historical_version_only_job_is_held_without_claim(db):
+    w = World(db)
+    w.runner.reader = FakeReader({"m": (PDF, "application/pdf")})
+    w.knowbase.pending = [upload_order("m")]
+    await ProcessingIntake(w.knowbase, w.schedule, clock=w.clock).pull()
+    await sql(
+        db, "UPDATE supply_job SET payload = payload - 'operation' - 'kind' - 'rule'"
+    )
+    [job] = await w.dispatch()
+    assert await w.runner.run(job) == "held"
+    assert await sql(db, "SELECT last_error FROM supply_job") == "order_unconfirmed"
+    assert await w.dispatch() == []
+    assert not w.knowbase.calls
+
+
+async def test_processing_handover_uses_locked_attempt_count(db):
+    w = World(db)
+    w.runner.reader = FakeReader({"m": (PDF, "application/pdf")})
+    order = upload_order("m")
+    w.knowbase.pending = [order]
+    w.knowbase.progress = "withdrawn"
+    await ProcessingIntake(w.knowbase, w.schedule, clock=w.clock).pull()
+    [job] = await w.dispatch()
+    stale = await w.runner.repo.get_job(job)
+    await sql(db, "UPDATE supply_job SET attempts=1")
+    assert await w.runner._run_process(stale) == "withdrawn"
+    assert w.knowbase.calls == [("check", order.operation)]

@@ -25,8 +25,10 @@ from typing import Any, Protocol, TypeGuard
 from urllib.parse import quote, urlsplit
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
 
 from app.domain.original_evidence import Origin
+from app.domain.processing_order import ProcessingOrder, ProcessingProgress
 from app.domain.supply.models import REASON_AWAITING_KNOWBASE, SupplyError
 from app.infrastructure.external.knowbase_app import (
     KnowbaseAppNotConfiguredError,
@@ -240,28 +242,55 @@ class HttpKnowbase:
         return int(body["recorded"])
 
     async def processing_grant(
-        self, material_id: str, version_no: int, *, owner: str = PUBLIC_OWNER
+        self,
+        material_id: str,
+        version_no: int,
+        *,
+        order: ProcessingOrder | None = None,
+        owner: str = PUBLIC_OWNER,
     ) -> str:
         body = await self._call(
             "POST",
             "/processing/grants",
-            json_body={
+            json_body=order.model_dump(mode="json")
+            if order
+            else {
                 "owner": owner,
                 "material_id": material_id,
                 "version_no": version_no,
             },
         )
-        return str(body["grant_id"])
+        grant = body.get("grant_id")
+        if not isinstance(grant, str) or not grant:
+            raise _unknown()
+        if order and (
+            body.get("ref") != f"reading:{order.operation}"
+            or body.get("beneficiary") != order.owner
+            or body.get("process") != "processing"
+            or body.get("executor_app") != "knowfeed"
+            or body.get("revoked_at") is not None
+        ):
+            raise _unknown()
+        return grant
 
-    async def pending_processing(self, limit: int) -> list[tuple[str, str, int]]:
-        body = await self._call_list(
+    async def pending_processing(self, limit: int) -> list[ProcessingOrder]:
+        body = await self._send(
             "GET", "/processing/pending", params={"limit": str(limit)}
         )
-        return [
-            (str(i["owner"]), str(i["material_id"]), int(i["version_no"]))
-            for i in body
-            if isinstance(i, dict)
-        ]
+        try:
+            return TypeAdapter(list[ProcessingOrder]).validate_python(body)
+        except ValidationError:
+            raise _unknown() from None
+
+    async def processing_progress(self, order: ProcessingOrder) -> str:
+        body = await self._call("GET", f"/processing/attempts/{order.operation}")
+        try:
+            progress = ProcessingProgress.model_validate(body)
+        except ValidationError:
+            raise _unknown() from None
+        if progress.model_dump(exclude={"status"}) != order.model_dump():
+            raise _unknown()
+        return progress.status
 
     async def write_text(
         self,
@@ -334,12 +363,6 @@ class HttpKnowbase:
             method, path, params=params, json_body=json_body, content=content
         )
         return body if isinstance(body, dict) else {}
-
-    async def _call_list(
-        self, method: str, path: str, *, params: dict[str, str] | None = None
-    ) -> list[Any]:
-        body = await self._send(method, path, params=params)
-        return body if isinstance(body, list) else []
 
     async def _deliver(
         self,

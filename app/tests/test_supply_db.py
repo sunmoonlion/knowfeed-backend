@@ -11,6 +11,7 @@ import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from test_durable_delivery_db import db as db
@@ -20,6 +21,7 @@ from app.application.supply.demands import DemandService
 from app.application.supply.jobs import JobRunner
 from app.application.supply.processing import FIELD_TO_CODE, statements_from_pages
 from app.application.supply.scheduler import Scheduler
+from app.domain.processing_order import ProcessingOrder
 from app.domain.securities.report_statements import PageWords, Word
 from app.domain.supply.models import DemandItemIn, DescriptionKey, Entry, SupplyError
 from app.infrastructure.repositories.supply import SqlSupplyRepository
@@ -46,6 +48,19 @@ class Clock:
         return self.now
 
 
+def upload_order(
+    material_id, kind="pages", rule="pages-pdfplumber-1", owner="alice", version=1
+):
+    return ProcessingOrder(
+        owner=owner,
+        material_id=material_id,
+        version_no=version,
+        operation=uuid4(),
+        kind=kind,
+        rule=rule,
+    )
+
+
 class FakeKnowbase:
     def __init__(self) -> None:
         self.calls: list[tuple[str, object]] = []
@@ -53,7 +68,8 @@ class FakeKnowbase:
         self.fail_deliver: SupplyError | None = None
         self.confirmations: dict[str, dict] = {}
         self.delivered: list[dict] = []
-        self.pending: list[tuple[str, str, int]] = []
+        self.pending: list[ProcessingOrder] = []
+        self.progress = "ready"
 
     async def check_confirmation(self, confirmation_id, subject):
         found = self.confirmations.get(confirmation_id)
@@ -92,10 +108,14 @@ class FakeKnowbase:
         return len(references)
 
     async def processing_grant(
-        self, material_id, version_no, *, owner="public:disclosure"
+        self, material_id, version_no, *, owner="public:disclosure", order=None
     ):
         self.calls.append(("grant", owner))
         return "g-1"
+
+    async def processing_progress(self, order):
+        self.calls.append(("check", order.operation))
+        return self.progress
 
     async def pending_processing(self, limit):
         return list(self.pending)[:limit]

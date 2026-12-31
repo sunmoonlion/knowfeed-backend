@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from app.domain.original_evidence import Origin
+from app.domain.processing_order import ProcessingOrder
 from app.domain.supply.models import DescriptionKey, SupplyError
 from app.infrastructure.external.knowbase_supply import HttpKnowbase
 
@@ -181,18 +182,33 @@ async def test_processing_uploads_pending_list_grant_text_and_reading_by_grant()
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/api/internal/v2/user-data")
         if path == "/processing/pending":
-            return httpx.Response(
-                200, json=[{"owner": "alice", "material_id": "m-9", "version_no": 2}]
-            )
+            return httpx.Response(200, json=[order.model_dump(mode="json")])
         if path == "/processing/grants":
-            return httpx.Response(201, json={"grant_id": "g-9"})
+            return httpx.Response(
+                201,
+                json={
+                    "grant_id": "g-9",
+                    "ref": f"reading:{order.operation}",
+                    "beneficiary": "alice",
+                    "process": "processing",
+                    "executor_app": "knowfeed",
+                },
+            )
         return httpx.Response(201, json={})
 
+    order = ProcessingOrder(
+        owner="alice",
+        material_id="m-9",
+        version_no=2,
+        kind="text",
+        rule="text-1",
+        operation="25b57874-24dd-464e-ba41-5df8812d1034",
+    )
     kb, seen = client(handler)
-    assert await kb.pending_processing(50) == [("alice", "m-9", 2)]
+    assert await kb.pending_processing(50) == [order]
     assert dict(seen[0].url.params) == {"limit": "50"}
-    assert await kb.processing_grant("m-9", 2, owner="alice") == "g-9"
-    assert json.loads(seen[1].content)["owner"] == "alice"
+    assert await kb.processing_grant("m-9", 2, owner="alice", order=order) == "g-9"
+    assert json.loads(seen[1].content) == order.model_dump(mode="json")
     await kb.write_text(
         "g-9", "text-1", "正文", title="标题", published_on=date(2026, 10, 1)
     )

@@ -14,13 +14,26 @@ import httpx
 import pytest
 from jsonschema import Draft202012Validator
 
-from app.application.supply.processing import FACTS_VERSION, StatementFacts, _one
+from app.application.supply.processing import StatementFacts, _one
 from app.domain.original_evidence import Origin
+from app.domain.processing_order import FACTS_VERSION
 from app.domain.securities.report_statements import ExtractedRow, ExtractedStatement
 from app.domain.supply.models import Reference
 from app.infrastructure.external.knowbase_supply import HttpKnowbase
 
 PARENT = Path(__file__).resolve().parents[3]
+
+
+def test_processing_order_matches_locked_provider_and_client():
+    lock_path = PARENT / "contracts/knowbase-reading-orders-lock.json"
+    if not lock_path.exists():
+        pytest.skip("parent contract lock is not checked out")
+    lock = json.loads(lock_path.read_text())
+    model = Path(__file__).resolve().parents[1] / "app/domain/processing_order.py"
+    assert hashlib.sha256(model.read_bytes()).hexdigest() == lock["model_sha256"]
+    schema = PARENT.parent / "knowbase-app/contracts/reading-orders/v1/orders.json"
+    if schema.exists():
+        assert hashlib.sha256(schema.read_bytes()).hexdigest() == lock["schema_sha256"]
 
 
 def validator(model: str) -> Draft202012Validator:

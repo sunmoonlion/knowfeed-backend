@@ -10,7 +10,15 @@ from datetime import timedelta
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 from test_supply_catalog_db import REG, Desk
-from test_supply_db import KEY, PDF, FakeCatalog, FakeKnowbase, World, refused
+from test_supply_db import (
+    KEY,
+    PDF,
+    FakeCatalog,
+    FakeKnowbase,
+    World,
+    refused,
+    upload_order,
+)
 from test_supply_schedule_db import FakeReader, job_of, submit, year
 
 from app.application.ports.supply import Page
@@ -478,15 +486,16 @@ class RefusingReader(FakeReader):
         raise SupplyError(422, "material_withdrawn", "withdrawn")
 
 
-async def test_review_7_a_failed_upload_processing_writes_a_failed_reading(db):
+async def test_review_7_a_withdrawn_upload_does_not_record_a_text_failure(db):
     w = WebWorld(db)
     w.runner.reader = RefusingReader({})
-    w.knowbase.pending = [("alice", "m-1", 1)]
+    w.knowbase.pending = [upload_order("m-1")]
+    w.knowbase.progress = "withdrawn"
     await ProcessingIntake(w.knowbase, w.schedule, clock=w.clock).pull()
     [job] = await w.dispatch()
-    assert await w.runner.run(job) == "failed"
-    # 写一条「没成」，knowbase 的待加工清单就不再列它；授权交还
-    assert ("failed", "text") in w.knowbase.calls
+    assert await w.runner.run(job) == "withdrawn"
+    assert await sql(db, "SELECT last_error FROM supply_job") == "pages:withdrawn"
+    assert not any(kind == "failed" for kind, _ in w.knowbase.calls)
     assert w.runner.reader.released == ["g-1"]  # type: ignore[union-attr]
 
 
@@ -559,7 +568,7 @@ async def test_review_15_concurrent_acceptances_do_not_500(db):
 async def test_upload_processing_still_uses_its_own_queue(db):
     """加工队列（不是渠道）的作业照旧能手动再排。"""
     w = WebWorld(db)
-    w.knowbase.pending = [("alice", "m-2", 1)]
+    w.knowbase.pending = [upload_order("m-2")]
     await ProcessingIntake(w.knowbase, w.schedule, clock=w.clock).pull()
     job = str(
         await sql(

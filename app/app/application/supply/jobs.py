@@ -49,8 +49,6 @@ from app.application.ports.supply import (
 )
 from app.application.supply.original_evidence import origin_for, verified_notice
 from app.application.supply.processing import (
-    FACTS_VERSION,
-    PAGES_VERSION,
     REPORT_SHAPES,
     PdfPages,
     PdfWords,
@@ -59,12 +57,18 @@ from app.application.supply.processing import (
     wanted_readings,
 )
 from app.application.supply.readings import (
-    PDF_TEXT_VERSION,
-    TEXT_VERSION,
     form_of,
     pdf_text_reading,
     recognize_periodic,
     text_reading,
+)
+from app.domain.processing_order import (
+    FACTS_VERSION,
+    PAGES_VERSION,
+    PDF_TEXT_VERSION,
+    TEXT_VERSION,
+    ProcessingOrder,
+    processing_rules,
 )
 from app.domain.supply.catalog import AUTO_PAUSE_AFTER, web_doc_id
 from app.domain.supply.models import (
@@ -1076,7 +1080,6 @@ class JobRunner:
         media_type: str,
         facts_key: DescriptionKey | None,
         *,
-        recognize: bool = False,
         needed: set[str] | None = None,
         title: str | None = None,
         published_on: date | None = None,
@@ -1089,7 +1092,7 @@ class JobRunner:
         if form == "pdf":
             pages = (
                 await self._write_pages(grant, material_id, content)
-                if needed is None or "pages" in needed or recognize
+                if needed is None or "pages" in needed
                 else None
             )
             if pages is not None:
@@ -1117,9 +1120,6 @@ class JobRunner:
                         published_on=published_on,
                     )
                     done.add("text")
-            if recognize and facts_key is None and pages is not None:
-                # 上传的 PDF 没有渠道给的描述：从封面认是不是定期报告全文
-                facts_key = recognize_periodic(pages)
             if (
                 (needed is None or "table" in needed)
                 and facts_key is not None
@@ -1127,7 +1127,11 @@ class JobRunner:
             ):
                 done.add("table")
             return done
-        if form in ("html", "text"):
+        if form in ("html", "text") or (
+            form == "table"
+            and needed == {"text"}
+            and "text" in processing_rules(media_type)
+        ):
             if needed is not None and "text" not in needed:
                 return done
             try:
@@ -1168,16 +1172,16 @@ class JobRunner:
     ) -> list[dict[str, object]] | None:
         try:
             pages = await asyncio.to_thread(pages_reading, pdf, self.pdf_pages)
-            await self.knowbase.write_pages(grant, PAGES_VERSION, pages)
-            return pages
-        except SupplyError:
-            raise
+            if not pages:
+                raise ValueError("no pages")
         except Exception as exc:
             log.warning("supply_pages_failed material=%s error=%s", material_id, exc)
             await self.knowbase.write_failed(
                 grant, "pages", PAGES_VERSION, "unreadable"
             )
             return None
+        await self.knowbase.write_pages(grant, PAGES_VERSION, pages)
+        return pages
 
     async def _write_facts(
         self, grant: str, material_id: str, pdf: bytes, key: DescriptionKey
@@ -1207,68 +1211,125 @@ class JobRunner:
     # —— 上传资料的加工作业 ——
 
     async def _run_process(self, job: Job, token: str | None = None) -> str:
-        """上传资料的加工（0045 第 3.4 节）：凭本人的加工依据领一条只这一版、只这个目的
-        的加工授权，经 knowbase 接口读原件（不碰桶、不留存），加工，写回读法，交还授权。
-        资料在加工中被撤销、清除的，knowbase 拒绝写回，作业照实结束。
-
-        彻底失败（4xx、重试用完）时写一条「没成」的读法，免得 knowbase 的待加工清单一直
-        列着它、每分钟又建一个作业（独立审第 7 条）。"""
+        """只有第一次领取能执行。断线、重启或接管时只查原操作号。"""
         attempt = await self.repo.start_attempt(job.id, self.now(), token=token)
-        if attempt is None:
+        if not attempt:
             return "skipped"
-        job = await self.repo.get_job(job.id) or job
-        owner = str(job.payload["owner"])
-        material_id = str(job.payload["material_id"])
-        version_no = int(job.payload["version_no"])  # type: ignore[arg-type]
-        grant: str | None = None
+        # Recheck the attempt count after taking the job lock.
+        current = await self.repo.get_job(job.id)
+        if current is None:
+            return "skipped"
+        job = current
         try:
-            if self.reader is None:
-                raise SupplyError(
-                    503, "reader_not_configured", "user-data-read is not set"
-                )
+            order = ProcessingOrder.model_validate(job.payload)
+        except ValueError:
+            # 旧作业只有版号，无法推断已派的范围和结果。
+            await self._hold_processing(job, attempt, "order_unconfirmed", token)
+            return "held"
+        if str(order.operation) != job.id:
+            await self._hold_processing(job, attempt, "operation_mismatch", token)
+            return "held"
+        if job.attempts > 1:
+            return await self._check_processing(job, attempt, order, token)
+        if self.reader is None:
+            # 未领授权，允许配置恢复后首次领取。
+            await self.repo.finish_attempt(
+                job.id,
+                attempt,
+                self.now(),
+                outcome="retry",
+                reason="reader_not_configured",
+                job_status="waiting",
+                not_before=self.now() + _BACKOFF[0],
+                refund=True,
+                token=token,
+            )
+            return "retry"
+        grant = None
+        try:
             grant = await self.knowbase.processing_grant(
-                material_id, version_no, owner=owner
+                order.material_id, order.version_no, owner=order.owner, order=order
             )
-            content, media_type = await self.reader.content(
-                grant, material_id, version_no
+            content, media = await self.reader.content(
+                grant, order.material_id, order.version_no
             )
-            done = await self._process(
-                grant, material_id, content, media_type, None, recognize=True
-            )
-        except Exception as exc:
-            code = exc.code if isinstance(exc, SupplyError) else type(exc).__name__
-            temporary = not isinstance(exc, SupplyError) or (
-                exc.status >= 500 or exc.status == 429
-            )
-            if not isinstance(exc, SupplyError):
-                log.exception("supply_process_failed job=%s", job.id)
-            if temporary and job.attempts < MAX_ATTEMPTS:
-                if grant is not None:
-                    await self._release(grant)
-                return await self._retry(job, attempt, code, token=token)
-            if grant is not None:
+            if processing_rules(media).get(order.kind) != order.rule:
+                raise SupplyError(
+                    409, "processing_changed", "check the rule and source"
+                )
+            if order.kind == "table":
                 try:
-                    await self.knowbase.write_failed(
-                        grant, "text", TEXT_VERSION, f"processing_failed:{code}"[:200]
+                    pages = await asyncio.to_thread(
+                        pages_reading, content, self.pdf_pages
                     )
-                except Exception as written:  # 写不回去（授权已撤）也照实结束作业
+                    key = recognize_periodic(pages)
+                except Exception as exc:
                     log.warning(
-                        "supply_process_failed_unwritten error=%s",
-                        type(written).__name__,
+                        "supply_cover_failed job=%s error=%s",
+                        job.id,
+                        type(exc).__name__,
                     )
+                    key = None
+                if key is None:
+                    await self.knowbase.write_failed(
+                        grant, order.kind, order.rule, "report_not_recognized"
+                    )
+                else:
+                    await self._write_facts(grant, order.material_id, content, key)
+            else:
+                await self._process(
+                    grant, order.material_id, content, media, None, needed={order.kind}
+                )
+        except Exception as exc:
+            log.warning(
+                "supply_processing_check job=%s error=%s",
+                job.id,
+                exc.code if isinstance(exc, SupplyError) else type(exc).__name__,
+            )
+        finally:
+            if grant:
                 await self._release(grant)
-            await self._finish(job, attempt, "failed", code, "failed", token=token)
-            return "failed"
-        await self._release(grant)
-        await self._finish(
-            job,
+        return await self._check_processing(job, attempt, order, token)
+
+    async def _check_processing(
+        self, job: Job, attempt: str, order: ProcessingOrder, token: str | None
+    ) -> str:
+        try:
+            status = await self.knowbase.processing_progress(order)
+        except Exception as exc:
+            log.warning(
+                "supply_receipt_unconfirmed job=%s error=%s", job.id, type(exc).__name__
+            )
+            status = "unconfirmed"
+        if status in ("ready", "failed", "withdrawn"):
+            outcome = "done" if status == "ready" else status
+            await self._finish(
+                job,
+                attempt,
+                outcome,
+                None if status == "ready" else order.kind + ":" + status,
+                "done" if status == "ready" else "failed",
+                token=token,
+            )
+            return outcome
+        if job.attempts < MAX_ATTEMPTS:
+            return await self._retry(job, attempt, "check_receipt", token=token)
+        await self._hold_processing(job, attempt, "receipt_unconfirmed", token)
+        return "held"
+
+    async def _hold_processing(
+        self, job: Job, attempt: str, reason: str, token: str | None
+    ) -> None:
+        await self.repo.finish_attempt(
+            job.id,
             attempt,
-            "done",
-            ",".join(sorted(done)) or "nothing_ready",
-            "done",
+            self.now(),
+            outcome="unconfirmed",
+            reason=reason,
+            job_status="waiting",
+            not_before=datetime.max.replace(tzinfo=UTC),
             token=token,
         )
-        return "done"
 
     async def _keep(self, entry: Entry, content: bytes, media_type: str) -> Original:
         """原件一个字节不改先存下，按摘要去重，记出处（0045 第 3.4 节）。没交付成的从取到时
