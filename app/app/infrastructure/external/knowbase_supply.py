@@ -23,6 +23,7 @@ from datetime import date
 from functools import lru_cache
 from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
+from uuid import UUID
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -30,6 +31,8 @@ from pydantic import TypeAdapter, ValidationError
 from app.domain.original_evidence import Origin
 from app.domain.processing_order import (
     CollectedOriginalRead,
+    CopyCheck,
+    CopyReceipt,
     HandoffItem,
     HandoffResult,
     ProcessingOrder,
@@ -263,6 +266,28 @@ class HttpKnowbase:
         ):
             raise _unknown()
         return grant
+
+    async def pending_copies(self, after: UUID, limit: int) -> list[CopyCheck]:
+        return TypeAdapter(list[CopyCheck]).validate_python(
+            await self._send(
+                "GET",
+                "/supply-checks",
+                params=dict(after=str(after), limit=str(limit)),
+            )
+        )
+
+    async def send_copy(self, proof: CopyReceipt) -> CopyReceipt:
+        return CopyReceipt.model_validate(
+            await self._send(
+                "POST",
+                f"/supply-checks/{proof.check.operation}",
+                json_body=proof.model_dump(mode="json"),
+            )
+        )
+
+    async def copy_receipt(self, operation: UUID) -> CopyReceipt | None:
+        body = await self._send("GET", f"/supply-checks/{operation}")
+        return CopyReceipt.model_validate(body) if body is not None else None
 
     async def source_returns(self, after: int, limit: int) -> list[SourceReturn]:
         try:

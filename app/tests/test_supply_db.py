@@ -284,8 +284,18 @@ class FakeObjects:
     async def get(self, key):
         return self.data[key]
 
-    async def delete(self, key):
-        self.data.pop(key, None)
+    async def versions(self, key, sha256, size):
+        if key not in self.data:
+            return []
+        import hashlib
+
+        if hashlib.sha256(self.data[key]).hexdigest() != sha256:
+            raise ValueError("different bytes")
+        return ["stored"]
+
+    async def erase_version(self, key, version):
+        assert version == "stored"
+        self.data.pop(key)
 
 
 class FakePages:

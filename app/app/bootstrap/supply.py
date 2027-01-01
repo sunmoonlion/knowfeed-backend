@@ -10,6 +10,7 @@ from app.application.ports.supply import Catalog
 from app.application.supply.catalog import ChannelCatalog, TrialRunner
 from app.application.supply.cninfo import CninfoCatalog, Http
 from app.application.supply.cninfo_irm import CninfoIrmCatalog
+from app.application.supply.copy_checks import CopyChecks
 from app.application.supply.demands import DemandService
 from app.application.supply.directory import SecurityDirectory
 from app.application.supply.jobs import JobRunner
@@ -41,7 +42,9 @@ from app.infrastructure.external.render_client import HttpRenderer
 from app.infrastructure.external.wind import TOOLS, HttpWind
 from app.infrastructure.repositories.supply import SqlSupplyRepository
 from app.infrastructure.repositories.supply_catalog import SqlCatalogRepository
+from app.infrastructure.repositories.supply_checks import SqlCopyChecks
 from app.infrastructure.repositories.supply_directory import SqlDirectoryRepository
+from app.infrastructure.repositories.supply_retention import SqlRetention
 from app.infrastructure.repositories.supply_schedule import SqlScheduleRepository
 from app.infrastructure.repositories.supply_subscription import (
     SqlSubscriptionRepository,
@@ -220,9 +223,17 @@ def build_trial_runner(sessions: async_sessionmaker[AsyncSession]) -> TrialRunne
     )
 
 
+def build_copy_checks(sessions: async_sessionmaker[AsyncSession]) -> CopyChecks:
+    return CopyChecks(
+        SqlCopyChecks(sessions),
+        get_knowbase_supply(),
+        StorageObjects(get_object_storage()),
+    )
+
+
 def build_retention(sessions: async_sessionmaker[AsyncSession]) -> OriginalRetention:
     return OriginalRetention(
-        SqlCatalogRepository(lambda: sessions), StorageObjects(get_object_storage())
+        SqlRetention(sessions), StorageObjects(get_object_storage())
     )
 
 

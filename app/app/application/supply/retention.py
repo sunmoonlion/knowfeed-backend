@@ -1,11 +1,4 @@
-"""原件留存到期（SDD 0045 第 3.4 节，第七节块 7）：原件交 knowbase 拿到回执后再留 30 天，
-然后删对象存储里的内容，只留出处与摘要（`supply_original` 那一行留着，记删的时间）。
-
-由 beat 每小时触发一次（`app.tasks.supply_upkeep.purge_originals`），一次删一批。删不掉的
-（对象存储暂时不可用）留到下一轮；对象早就不在了的照删掉记。真源在 knowbase，以后要
-重新加工从 knowbase 取原件。注销、依法删除个人信息时不等 30 天就要真删（0043 第 2.8 节），
-那随注销流程做，不在这里。
-"""
+"""处理留存到期的供给副本。已发出删除的对象版本只核对存续。"""
 
 from __future__ import annotations
 
@@ -34,13 +27,11 @@ class OriginalRetention:
     async def purge_due(self, limit: int = BATCH) -> int:
         """删到期原件的内容；回删了几份。"""
         purged = 0
-        for original_id, _ in await self.repo.due_originals(self.now(), limit):
+        for original_id in await self.repo.due_originals(self.now(), limit):
             try:
-                if await self.repo.purge_if_due(
-                    original_id, self.now(), self.objects.delete
-                ):
+                if await self.repo.purge_if_due(original_id, self.now(), self.objects):
                     purged += 1
-            except Exception as exc:  # 下一轮再删；不让一份卡住整批
+            except Exception as exc:  # 每份独立核查
                 log.warning(
                     "supply_original_purge_failed original=%s error=%s",
                     original_id,

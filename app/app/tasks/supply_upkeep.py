@@ -2,6 +2,7 @@
 
 - 调度（每 5 秒）：把排着的作业按渠道、四档、按用户轮流排给 worker（`scheduler.py`）；
 - 每分钟从 KnowBase 领取获准的待加工读法，每个操作号只建一个作业。
+- 每分钟独立核对 KnowBase 处置涉及的供给副本，已发出的回执只查原号；
 - 原件留存到期（每小时）：交 knowbase 后留满 30 天的原件，删对象存储里的内容，记录留着；
   顺带删两天前的取数记录（限速只看近一分钟与今天）、一年多以前的订阅发现记录；
 - 待审网站过时限（每小时）：没人审的网站，在等它的需求项转「无法满足」；待审太多、等太久
@@ -62,6 +63,25 @@ async def _pull() -> int:
         return await build_processing_intake(postgres.session_factory).pull()
     finally:
         await postgres.shutdown()
+
+
+async def _check_copies() -> int:
+    from app.bootstrap.supply import build_copy_checks
+    from app.infrastructure.external.knowbase_supply import supply_relation
+
+    if supply_relation() is None:
+        return 0
+    postgres = get_postgres()
+    await postgres.init()
+    try:
+        return await build_copy_checks(postgres.session_factory).check()
+    finally:
+        await postgres.shutdown()
+
+
+@celery_app.task(name="app.tasks.supply_upkeep.check_copies")
+def check_copies() -> int:
+    return asyncio.run(_check_copies())
 
 
 async def _expire() -> int:

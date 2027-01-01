@@ -23,7 +23,7 @@ from app.infrastructure.external.app_supply_status import (
     StatusNotDelivered,
     status_relation,
 )
-from app.infrastructure.repositories.supply_catalog import SqlCatalogRepository
+from app.infrastructure.repositories.supply_retention import SqlRetention
 from app.infrastructure.repositories.supply_status import STATUS_TOPIC
 from app.infrastructure.storage.object_storage import ObjectStorage
 from core.config import get_settings
@@ -188,9 +188,7 @@ async def test_originals_lose_their_content_thirty_days_after_delivery(db):
     job_id = str(await sql(db, "SELECT id FROM supply_job"))
     await w.runner.run(job_id)
     [key] = list(w.objects.data)
-    retention = OriginalRetention(
-        SqlCatalogRepository(lambda: db), w.objects, clock=w.clock
-    )
+    retention = OriginalRetention(SqlRetention(db), w.objects, clock=w.clock)
     w.clock.now += timedelta(days=29)
     assert await retention.purge_due() == 0
     w.clock.now += timedelta(days=1, seconds=1)
@@ -211,11 +209,16 @@ async def test_originals_lose_their_content_thirty_days_after_delivery(db):
     await w.submit(owner="bob", confirmation="conf-2", idem="idem-bob-0001")
     job2 = str(await sql(db, "SELECT id FROM supply_job WHERE status = 'queued'"))
     assert await w.runner.run(job2) == "done"
-    assert list(w.objects.data) == [key]
-    assert await sql(db, "SELECT purged_at FROM supply_original") is None
+    [retained] = w.objects.data
+    assert retained != key
+    assert await sql(db, "SELECT count(purged_at) FROM supply_original") == 1
+    assert (
+        await sql(db, "SELECT count(*) FROM supply_original WHERE retirement IS NULL")
+        == 1
+    )
     # 到期时间按这次交付从头记，刚放回的内容不会被下一轮清理删掉
     assert await retention.purge_due() == 0
-    assert list(w.objects.data) == [key]
+    assert list(w.objects.data) == [retained]
 
 
 async def test_a_revived_original_is_not_purged_before_it_is_delivered_again(db):
@@ -225,7 +228,7 @@ async def test_a_revived_original_is_not_purged_before_it_is_delivered_again(db)
     w.confirm("conf-1", "alice", KEY)
     await w.submit()
     await w.runner.run(str(await sql(db, "SELECT id FROM supply_job")))
-    repo = SqlCatalogRepository(lambda: db)
+    repo = SqlRetention(db)
     retention = OriginalRetention(repo, w.objects, clock=w.clock)
     w.clock.now += timedelta(days=31)
     assert await retention.purge_due() == 1
@@ -234,26 +237,26 @@ async def test_a_revived_original_is_not_purged_before_it_is_delivered_again(db)
     catalog = FakeCatalog()
     [entry] = await catalog.list(KEY)
     await w.runner._keep(entry, *await catalog.fetch(entry))
-    assert await sql(db, "SELECT purge_after FROM supply_original") == (
-        w.clock.now + timedelta(days=30)
-    )
+    assert await sql(
+        db, "SELECT purge_after FROM supply_original WHERE retirement IS NULL"
+    ) == (w.clock.now + timedelta(days=30))
     assert await retention.purge_due() == 0
     w.clock.now += timedelta(days=31)
     assert await retention.purge_due() == 1
 
 
 class FailingObjects(FakeObjects):
-    async def delete(self, key):
+    async def versions(self, key, sha256, size):
         raise OSError("storage down")
 
 
-async def test_a_purge_that_fails_is_tried_again_next_round(db):
+async def test_a_failed_version_listing_is_rechecked_before_dispatch(db):
     w = World(db)
     w.confirm("conf-1", "alice", KEY)
     await w.submit()
     await w.runner.run(str(await sql(db, "SELECT id FROM supply_job")))
     w.clock.now += timedelta(days=31)
-    repo = SqlCatalogRepository(lambda: db)
+    repo = SqlRetention(db)
     assert (
         await OriginalRetention(repo, FailingObjects(), clock=w.clock).purge_due() == 0
     )
@@ -274,10 +277,15 @@ def test_local_storage_deletes_the_object_and_its_metadata(tmp_path, monkeypatch
             content_type="application/pdf",
             metadata={"a": "b"},
         )
-        assert storage.delete_all_versions(object_key="supply/originals/ab/abc") == 2
-        assert storage.delete_all_versions(object_key="supply/originals/ab/abc") == 0
+        key = "supply/originals/ab/abc"
+        digest = hashlib.sha256(b"%PDF").hexdigest()
+        versions = storage.original_versions(key, digest, 4)
+        assert len(versions) == 2
+        for v in versions:
+            storage.erase_original_version(key, v)
+        assert storage.original_versions(key, digest, 4) == []
         with pytest.raises(RuntimeError):
-            storage.delete_all_versions(object_key="../../etc/passwd")
+            storage.original_versions("../../etc/passwd", digest, 4)
     finally:
         get_settings.cache_clear()
 
@@ -306,6 +314,12 @@ class FakeS3:
             "IsTruncated": False,
         }
 
+    def get_object(self, Bucket, Key, VersionId):
+        from io import BytesIO
+
+        assert VersionId in ("v1", "v2")
+        return {"Body": BytesIO(b"data"), "ContentLength": 4}
+
     def delete_object(self, Bucket, Key, VersionId):
         self.deleted.append((Key, VersionId))
 
@@ -319,8 +333,14 @@ def test_s3_deletes_every_version_of_that_key_only(monkeypatch):
     try:
         storage = ObjectStorage()
         fake = FakeS3()
-        monkeypatch.setattr(storage, "s3_client", lambda: fake)
-        assert storage.delete_all_versions(object_key="supply/originals/ab/abc") == 3
+        monkeypatch.setattr(storage, "s3_client", lambda **options: fake)
+        key = "supply/originals/ab/abc"
+        versions = storage.original_versions(
+            key, hashlib.sha256(b"data").hexdigest(), 4
+        )
+        assert versions == ["v1", "v2", "d1"]
+        for v in versions:
+            storage.erase_original_version(key, v)
         assert fake.deleted == [
             ("supply/originals/ab/abc", "v1"),
             ("supply/originals/ab/abc", "v2"),
@@ -337,8 +357,9 @@ async def test_renewal_after_listing_prevents_object_deletion(db):
     await w.submit()
     await w.runner.run(str(await sql(db, "SELECT id FROM supply_job")))
     w.clock.now += timedelta(days=31)
-    repo = SqlCatalogRepository(lambda: db)
-    [(original, key)] = await repo.due_originals(w.clock.now, 1)
+    repo = SqlRetention(db)
+    [original] = await repo.due_originals(w.clock.now, 1)
+    [key] = w.objects.data
     content = w.objects.data[key]
     await w.repo.mark_delivered(
         original,
@@ -346,26 +367,30 @@ async def test_renewal_after_listing_prevents_object_deletion(db):
         w.clock.now + timedelta(days=30),
         restore=lambda key: w.objects.put(key, content, "application/pdf"),
     )
-    assert not await repo.purge_if_due(original, w.clock.now, w.objects.delete)
+    assert not await repo.purge_if_due(original, w.clock.now, w.objects)
     assert w.objects.data[key] == content
 
 
-async def test_delivery_restores_bytes_after_an_interrupted_purge(db):
+async def test_delivery_restores_bytes_after_an_interrupted_purge(db, monkeypatch):
     w = World(db)
     w.confirm("conf-1", "alice", KEY)
     await w.submit()
     await w.runner.run(str(await sql(db, "SELECT id FROM supply_job")))
     w.clock.now += timedelta(days=31)
-    repo = SqlCatalogRepository(lambda: db)
-    [(original, key)] = await repo.due_originals(w.clock.now, 1)
+    repo = SqlRetention(db)
+    [original] = await repo.due_originals(w.clock.now, 1)
+    [key] = w.objects.data
     content = w.objects.data[key]
 
-    async def interrupted(path):
-        await w.objects.delete(path)
+    erase = w.objects.erase_version
+
+    async def interrupted(path, version):
+        await erase(path, version)
         raise OSError("lost acknowledgement")
 
+    monkeypatch.setattr(w.objects, "erase_version", interrupted)
     with pytest.raises(OSError):
-        await repo.purge_if_due(original, w.clock.now, interrupted)
+        await repo.purge_if_due(original, w.clock.now, w.objects)
     assert key not in w.objects.data
     await w.repo.mark_delivered(
         original,
@@ -373,5 +398,39 @@ async def test_delivery_restores_bytes_after_an_interrupted_purge(db):
         w.clock.now + timedelta(days=30),
         restore=lambda key: w.objects.put(key, content, "application/pdf"),
     )
-    assert w.objects.data[key] == content
+    [new_key] = w.objects.data
+    assert key != new_key and w.objects.data[new_key] == content
+    assert await repo.purge_if_due(original, w.clock.now, w.objects)
     assert await repo.due_originals(w.clock.now, 1) == []
+    assert list(w.objects.data) == [new_key]
+
+
+async def test_unconfirmed_retirement_never_repeats_delete_and_fresh_copy_is_distinct(
+    db, monkeypatch
+):
+    w = World(db)
+    w.confirm("conf-1", "alice", KEY)
+    await w.submit()
+    await w.runner.run(str(await sql(db, "SELECT id FROM supply_job")))
+    [first] = list(w.objects.data)
+    calls = []
+
+    async def unknown(key, version):
+        calls.append(key)
+        raise TimeoutError
+
+    monkeypatch.setattr(w.objects, "erase_version", unknown)
+    w.clock.now += timedelta(days=31)
+    retention = OriginalRetention(SqlRetention(db), w.objects, clock=w.clock)
+    assert not await retention.purge_due()
+    assert not await retention.purge_due()
+    assert calls == [first]
+    from test_supply_db import FakeCatalog
+
+    catalogue = FakeCatalog()
+    [entry] = await catalogue.list(KEY)
+    again = await w.runner._keep(entry, *await catalogue.fetch(entry))
+    assert again.object_key != first
+    w.objects.data.pop(first)
+    assert await retention.purge_due() == 1
+    assert set(w.objects.data) == {again.object_key} and calls == [first]

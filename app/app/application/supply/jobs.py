@@ -850,7 +850,7 @@ class JobRunner:
                 and value.rule == processing_rules(original.media_type).get(kind)
             }
             if missing:
-                if content is None and original.purged_at is None:
+                if content is None and original.available:
                     content = await self.objects.get(original.object_key)
                 if (
                     content is not None
@@ -1063,17 +1063,17 @@ class JobRunner:
         """原件一个字节不改先存下，按摘要去重，记出处（0045 第 3.4 节）。没交付成的从取到时
         起留 30 天（同交付后的留存期，0045 第 3.4 节没另写）；交付成了从交付时重新算。"""
         sha = hashlib.sha256(content).hexdigest()
-        key = f"supply/originals/{sha[:2]}/{sha}"
+        identity = self.new_id()
         return await self.repo.keep_original(
             Original(
-                id=self.new_id(),
+                id=identity,
                 sha256=sha,
                 channel_id=entry.channel_id,
                 channel_doc_id=entry.channel_doc_id,
                 source_url=entry.url,
                 media_type=media_type,
                 size_bytes=len(content),
-                object_key=key,
+                object_key=Original.path(sha, identity),
                 fetched_at=self.now(),
                 purge_after=self.now() + RETENTION,
             ),

@@ -194,8 +194,48 @@ def _original(row: SupplyOriginal) -> Original:
         fetched_at=row.fetched_at,
         delivered_at=row.delivered_at,
         purge_after=row.purge_after,
-        purged_at=row.purged_at,
+        available=row.retirement is None,
     )
+
+
+async def _keep_copy(
+    session: AsyncSession,
+    original: Original,
+    meta: dict[str, object],
+    write: Callable[[str], Awaitable[None]],
+) -> SupplyOriginal:
+    # Deduplication ends with the first deletion intent. A new delivery cannot
+    # reuse a key that may still have a DELETE in flight.
+    key = uuid.UUID(original.id)
+    stmt = insert(SupplyOriginal).values(
+        id=key,
+        sha256=original.sha256,
+        channel_id=original.channel_id,
+        channel_doc_id=original.channel_doc_id,
+        source_url=original.source_url,
+        media_type=original.media_type,
+        size_bytes=original.size_bytes,
+        object_key=original.object_key,
+        meta=meta,
+        fetched_at=original.fetched_at,
+        purge_after=original.purge_after,
+    )
+    row = (
+        await session.scalars(
+            stmt.on_conflict_do_update(
+                index_elements=[SupplyOriginal.sha256],
+                index_where=SupplyOriginal.retirement.is_(None),
+                set_={
+                    "purge_after": func.greatest(
+                        SupplyOriginal.purge_after, stmt.excluded.purge_after
+                    )
+                },
+            ).returning(SupplyOriginal)
+        )
+    ).one()
+    if row.id == key:
+        await write(row.object_key)
+    return row
 
 
 def _delivery(row: SupplyOriginalDelivery) -> OriginalDelivery:
@@ -787,8 +827,7 @@ class SqlSupplyRepository:
                 .where(
                     SupplyOriginal.channel_id == channel,
                     SupplyOriginal.channel_doc_id == query,
-                    SupplyOriginal.purged_at.is_(None),
-                    SupplyOriginal.purge_pending.is_(False),
+                    SupplyOriginal.retirement.is_(None),
                 )
                 .order_by(SupplyOriginal.fetched_at.desc())
                 .limit(1)
@@ -802,40 +841,7 @@ class SqlSupplyRepository:
         write: Callable[[str], Awaitable[None]],
     ) -> Original:
         async with self._sessions()() as session, session.begin():
-            created = await session.scalar(
-                insert(SupplyOriginal)
-                .values(
-                    id=uuid.UUID(original.id),
-                    sha256=original.sha256,
-                    channel_id=original.channel_id,
-                    channel_doc_id=original.channel_doc_id,
-                    source_url=original.source_url,
-                    media_type=original.media_type,
-                    size_bytes=original.size_bytes,
-                    object_key=original.object_key,
-                    meta=meta,
-                    fetched_at=original.fetched_at,
-                    purge_after=original.purge_after,
-                )
-                .on_conflict_do_nothing(index_elements=["sha256"])
-                .returning(SupplyOriginal.id)
-            )
-            row = (
-                await session.scalars(
-                    select(SupplyOriginal)
-                    .where(SupplyOriginal.sha256 == original.sha256)
-                    .with_for_update()
-                )
-            ).one()
-            if created or row.purge_pending or row.purged_at is not None:
-                await write(row.object_key)
-            row.purge_pending = False
-            row.purged_at = None
-            if original.purge_after and (
-                not row.purge_after or original.purge_after > row.purge_after
-            ):
-                row.purge_after = original.purge_after
-            return _original(row)
+            return _original(await _keep_copy(session, original, meta, write))
 
     async def mark_delivered(
         self,
@@ -857,10 +863,18 @@ class SqlSupplyRepository:
             )
             if row is None:
                 return
-            if row.purge_pending or row.purged_at is not None:
-                await restore(row.object_key)
-                row.purge_pending = False
-                row.purged_at = None
+            if row.retirement is not None:
+                key = str(uuid.uuid4())
+                renewed = replace(
+                    _original(row),
+                    id=key,
+                    object_key=Original.path(row.sha256, key),
+                    fetched_at=at,
+                    delivered_at=None,
+                    purge_after=purge_after,
+                    available=True,
+                )
+                row = await _keep_copy(session, renewed, row.meta, restore)
             row.delivered_at = max(at, row.delivered_at) if row.delivered_at else at
             if row.purge_after is None or purge_after > row.purge_after:
                 row.purge_after = purge_after

@@ -236,8 +236,13 @@ class StorageObjects:
             self._storage.get_bytes, object_key=key, max_bytes=MAX_PDF_BYTES
         )
 
-    async def delete(self, key: str) -> None:
-        await asyncio.to_thread(self._storage.delete_all_versions, object_key=key)
+    async def versions(self, key: str, sha256: str, size: int) -> list[str]:
+        return await asyncio.to_thread(
+            self._storage.original_versions, key, sha256, size
+        )
+
+    async def erase_version(self, key: str, version: str) -> None:
+        await asyncio.to_thread(self._storage.erase_original_version, key, version)
 
 
 class PdfPlumberPages:

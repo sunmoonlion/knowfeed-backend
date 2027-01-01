@@ -6,10 +6,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.domain.original_evidence import Origin
 from app.domain.processing_order import (
     CollectedOriginalRead,
+    CopyCheck,
+    CopyReceipt,
     HandoffItem,
     HandoffResult,
     ProcessingOrder,
@@ -346,13 +349,25 @@ class MonitorRepository(Protocol):
         ...
 
 
+class CopyLedger(Protocol):
+    async def prepare(
+        self, check: CopyCheck, store: ObjectStore, now: datetime
+    ) -> CopyReceipt | None: ...
+    async def unknown(self, now: datetime, limit: int) -> list[CopyReceipt]: ...
+    async def confirm(self, proof: CopyReceipt, now: datetime) -> None: ...
+
+
+class CopyDesk(Protocol):
+    async def pending_copies(self, after: UUID, limit: int) -> list[CopyCheck]: ...
+    async def send_copy(self, proof: CopyReceipt) -> CopyReceipt: ...
+    async def copy_receipt(self, operation: UUID) -> CopyReceipt | None: ...
+
+
 class RetentionRepository(Protocol):
-    async def due_originals(self, now: datetime, limit: int) -> list[tuple[str, str]]:
-        """到期、内容还没删的原件：（编号，对象键）。"""
-        ...
+    async def due_originals(self, now: datetime, limit: int) -> list[str]: ...
 
     async def purge_if_due(
-        self, original_id: str, at: datetime, delete: Callable[[str], Awaitable[None]]
+        self, original_id: str, at: datetime, store: ObjectStore
     ) -> bool: ...
 
 
@@ -519,9 +534,9 @@ class ObjectStore(Protocol):
 
     async def get(self, key: str) -> bytes: ...
 
-    async def delete(self, key: str) -> None:
-        """真删这个键的内容（桶开了版本的，每个版本都删）；早就不在了也算删了。"""
-        ...
+    async def versions(self, key: str, sha256: str, size: int) -> list[str]: ...
+
+    async def erase_version(self, key: str, version: str) -> None: ...
 
 
 class KnowbaseUser(Protocol):

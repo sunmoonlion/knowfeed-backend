@@ -1,10 +1,10 @@
-"""来源目录、缺口清单、队列监控、原件留存的记录（PostgreSQL，SDD 0045 第 3.1、3.3、3.4 节、
+"""来源目录、缺口清单、队列监控的记录（PostgreSQL，SDD 0045 第 3.1、3.3、3.4 节、
 第四节）。"""
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import datetime
 
 from sqlalchemy import and_, case, func, or_, select, update
@@ -47,7 +47,6 @@ from app.infrastructure.models.supply import (
     SupplyDemand,
     SupplyDemandItem,
     SupplyJob,
-    SupplyOriginal,
 )
 from app.infrastructure.repositories.supply import (
     OPEN_JOB,
@@ -781,47 +780,6 @@ class SqlCatalogRepository:
             row.not_before = None
             row.dispatch_token = None
             row.last_error = note
-            return True
-
-    # —— 原件留存 ——
-
-    async def due_originals(self, now: datetime, limit: int) -> list[tuple[str, str]]:
-        async with self._sessions()() as session:
-            rows = await session.execute(
-                select(SupplyOriginal.id, SupplyOriginal.object_key)
-                .where(
-                    or_(
-                        SupplyOriginal.purge_after <= now, SupplyOriginal.purge_pending
-                    ),
-                    SupplyOriginal.purged_at.is_(None),
-                )
-                .order_by(SupplyOriginal.purge_after)
-                .limit(limit)
-            )
-            return [(str(i), key) for i, key in rows.all()]
-
-    async def purge_if_due(
-        self, original_id: str, at: datetime, delete: Callable[[str], Awaitable[None]]
-    ) -> bool:
-        key = uuid.UUID(original_id)
-        async with self._sessions()() as session, session.begin():
-            row = await session.get(SupplyOriginal, key, with_for_update=True)
-            if row is None or row.purged_at is not None:
-                return False
-            if not row.purge_pending and (
-                row.purge_after is None or row.purge_after > at
-            ):
-                return False
-            row.purge_pending = True
-        # Persist the intent before deleting bytes. A new fetch clears it only after
-        # restoring the bytes under the same row lock, including after a worker crash.
-        async with self._sessions()() as session, session.begin():
-            row = await session.get(SupplyOriginal, key, with_for_update=True)
-            if row is None or not row.purge_pending:
-                return False
-            await delete(row.object_key)
-            row.purge_pending = False
-            row.purged_at = at
             return True
 
 

@@ -319,7 +319,7 @@ class SupplyOriginal(Base):
     __tablename__ = "supply_original"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
-    sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     channel_id: Mapped[str] = mapped_column(String(40), nullable=False)
     channel_doc_id: Mapped[str] = mapped_column(String(200), nullable=False)
     source_url: Mapped[str] = mapped_column(Text, nullable=False)
@@ -333,11 +333,22 @@ class SupplyOriginal(Base):
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     purge_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    purge_pending: Mapped[bool] = mapped_column(
-        Boolean, server_default=text("false"), nullable=False
-    )
+    retirement: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
 
     __table_args__ = (
+        UniqueConstraint("object_key", name="supply_copy_key"),
+        CheckConstraint(
+            "(purged_at IS NULL OR retirement IS NOT NULL) AND "
+            "(retirement IS NULL OR (jsonb_typeof(retirement)='object' AND "
+            "retirement ?& ARRAY['operation','issued']))",
+            name="supply_retirement_check",
+        ),
+        Index(
+            "active_supply_copy",
+            "sha256",
+            unique=True,
+            postgresql_where=text("retirement IS NULL"),
+        ),
         Index(
             "ix_supply_original_purge",
             "purge_after",

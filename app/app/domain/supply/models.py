@@ -684,7 +684,11 @@ class Original:
     fetched_at: datetime
     delivered_at: datetime | None = None
     purge_after: datetime | None = None
-    purged_at: datetime | None = None  # 内容已删，只留出处与摘要
+    available: bool = True
+
+    @staticmethod
+    def path(sha256: str, identity: str) -> str:
+        return f"supply/originals/{sha256[:2]}/{sha256}-{identity}"
 
 
 @dataclass(frozen=True)

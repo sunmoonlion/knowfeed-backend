@@ -84,46 +84,67 @@ class ObjectStorage:
             raise RuntimeError("stored_object_digest_mismatch")
         return data
 
-    def delete_all_versions(self, *, object_key: str) -> int:
-        """真删一个键：桶开了版本，只删最新版会留下旧版本与删除标记，所以每个版本、
-        每个删除标记都删（原件留存到期，SDD 0045 第 3.4 节）。回删了几个版本；早就不在了
-        的回 0。"""
-        if self._settings.storage_backend.lower() == "s3":
-            client = self.s3_client()
-            try:
-                removed = 0
-                marker: dict[str, str] = {}
-                while True:
-                    page = client.list_object_versions(
-                        Bucket=self.bucket, Prefix=object_key, **marker
-                    )
-                    for entry in [
-                        *page.get("Versions", []),
-                        *page.get("DeleteMarkers", []),
-                    ]:
-                        if entry.get("Key") != object_key:
-                            continue  # 前缀相同的别的键不动
-                        client.delete_object(
-                            Bucket=self.bucket,
-                            Key=object_key,
-                            VersionId=entry["VersionId"],
-                        )
-                        removed += 1
-                    if not page.get("IsTruncated"):
-                        return removed
-                    marker = {
-                        "KeyMarker": page["NextKeyMarker"],
-                        "VersionIdMarker": page["NextVersionIdMarker"],
-                    }
-            finally:
-                client.close()
-        target = self._local_path(object_key)
-        removed = 0
-        for path in (target, self._local_path(object_key + ".metadata.json")):
-            if path.exists():
-                path.unlink()
-                removed += 1
-        return removed
+    def original_versions(self, key: str, sha256: str, size: int) -> list[str]:
+        """Inspect only this generation. A prefix match cannot authorize deletion."""
+        if self._settings.storage_backend.lower() != "s3":
+            targets = (self._local_path(key), self._local_path(key + ".metadata.json"))
+            versions = []
+            for i, path in enumerate(targets):
+                if path.exists():
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    if not i and (path.stat().st_size != size or digest != sha256):
+                        raise RuntimeError("original_changed")
+                    versions.append(f"{i}:{digest}")
+            return versions
+        client = self.s3_client()
+        try:
+            versions = []
+            marker: dict[str, str] = {}
+            seen = set()
+            while True:
+                page = client.list_object_versions(
+                    Bucket=self.bucket, Prefix=key, **marker
+                )
+                for collection in ("Versions", "DeleteMarkers"):
+                    for obj in page.get(collection, []):
+                        if obj["Key"] != key:
+                            continue
+                        version = obj["VersionId"]
+                        if not version or version == "null" or version in versions:
+                            raise RuntimeError("original_version_unknown")
+                        if collection == "Versions":
+                            self.get_bytes(
+                                object_key=key,
+                                version_id=version,
+                                max_bytes=size,
+                                expected_sha256=sha256,
+                            )
+                        versions.append(version)
+                if page.get("IsTruncated") is False:
+                    return versions
+                cursor = (page["NextKeyMarker"], page["NextVersionIdMarker"])
+                if cursor in seen or not all(cursor):
+                    raise RuntimeError("original_list_incomplete")
+                seen.add(cursor)
+                marker = dict(KeyMarker=cursor[0], VersionIdMarker=cursor[1])
+        finally:
+            client.close()
+
+    def erase_original_version(self, key: str, version: str) -> None:
+        if not version or version == "null":
+            raise RuntimeError("original_version_unknown")
+        if self._settings.storage_backend.lower() != "s3":
+            index, digest = version.split(":", 1)
+            path = self._local_path(key + {"0": "", "1": ".metadata.json"}[index])
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise RuntimeError("original_changed")
+            path.unlink()
+            return
+        client = self.s3_client(single_attempt=True)
+        try:
+            client.delete_object(Bucket=self.bucket, Key=key, VersionId=version)
+        finally:
+            client.close()
 
     def put_json(self, *, object_key: str, payload: object) -> StoredObject:
         data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -212,7 +233,7 @@ class ObjectStorage:
         finally:
             client.close()
 
-    def s3_client(self):
+    def s3_client(self, *, single_attempt: bool = False):
         """Info-domain S3 client; callers close it. No implicit local fallback."""
         if self._settings.storage_backend.lower() != "s3":
             raise ValueError("artifact_reconcile_requires_s3")
@@ -232,7 +253,10 @@ class ObjectStorage:
                 s3={"addressing_style": addressing_style},
                 connect_timeout=3,
                 read_timeout=5,
-                retries={"mode": "standard", "total_max_attempts": 2},
+                retries={
+                    "mode": "standard",
+                    "total_max_attempts": 1 if single_attempt else 2,
+                },
             ),
         )
 

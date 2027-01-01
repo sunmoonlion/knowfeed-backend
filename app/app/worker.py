@@ -130,6 +130,10 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.supply_upkeep.subscription_rounds",
         "schedule": 60.0,
     },
+    "supply-check-copies": {
+        "task": "app.tasks.supply_upkeep.check_copies",
+        "schedule": 60.0,
+    },
     # 从 KnowBase 按操作号领取本人上传或质检补做的单项加工
     "supply-pull-processing": {
         "task": "app.tasks.supply_upkeep.pull_processing",
