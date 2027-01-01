@@ -24,14 +24,23 @@ from app.infrastructure.external.knowbase_supply import HttpKnowbase
 PARENT = Path(__file__).resolve().parents[3]
 
 
-def test_processing_order_matches_locked_provider_and_client():
-    lock_path = PARENT / "contracts/knowbase-reading-orders-lock.json"
+@pytest.mark.parametrize(
+    "name,module,schema_file",
+    [
+        ("reading-orders", "processing_order", "orders"),
+        ("original-evidence", "original_evidence", "origin"),
+    ],
+)
+def test_supply_model_matches_locked_provider_and_client(
+    name: str, module: str, schema_file: str
+) -> None:
+    lock_path = PARENT / f"contracts/knowbase-{name}-lock.json"
     if not lock_path.exists():
         pytest.skip("parent contract lock is not checked out")
     lock = json.loads(lock_path.read_text())
-    model = Path(__file__).resolve().parents[1] / "app/domain/processing_order.py"
+    model = Path(__file__).resolve().parents[1] / f"app/domain/{module}.py"
     assert hashlib.sha256(model.read_bytes()).hexdigest() == lock["model_sha256"]
-    schema = PARENT.parent / "knowbase-app/contracts/reading-orders/v1/orders.json"
+    schema = PARENT.parent / f"knowbase-app/contracts/{name}/v1/{schema_file}.json"
     if schema.exists():
         assert hashlib.sha256(schema.read_bytes()).hexdigest() == lock["schema_sha256"]
 

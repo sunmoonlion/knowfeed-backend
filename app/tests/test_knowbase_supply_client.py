@@ -14,7 +14,7 @@ from uuid import UUID
 import httpx
 import pytest
 
-from app.domain.original_evidence import Origin
+from app.domain.original_evidence import Origin, RelatedPublication
 from app.domain.processing_order import FACTS_VERSION, ProcessingOrder
 from app.domain.supply.models import DescriptionKey, SupplyError
 from app.infrastructure.external.knowbase_supply import HttpKnowbase
@@ -143,6 +143,9 @@ async def test_requests_follow_the_knowbase_endpoints():
             publication="2",
             revision="2",
             evidence="archive-3",
+            related=RelatedPublication(
+                kind="erratum", publication="1", revision="1", edition="full"
+            ),
         ),
         channel="cninfo",
         channel_doc_id="000858:announcement:1",
@@ -158,6 +161,11 @@ async def test_requests_follow_the_knowbase_endpoints():
         source_url="http://static.cninfo.com.cn/y.PDF",
     )
     announced = seen.pop(1)
+    linked = Origin.model_validate_json(announced.headers["X-SunMoon-Origin"])
+    assert (
+        linked.related and linked.related.publication == "1" and not linked.correction
+    )
+    assert "related" not in json.loads(deliver.headers["X-SunMoon-Origin"])
     assert announced.url.params.get_list("topics") == ["equity", "supervision"]
     assert "period_end" not in announced.url.params
     assert deliver.headers["Authorization"] == "Bearer service-token"
