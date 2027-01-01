@@ -211,7 +211,8 @@ async def test_a_user_subscribes_and_manages_the_subscription(db):
     listed = await client.get("/api/web/v1/supply/subscriptions")
     assert [x["subscription_id"] for x in listed.json()] == [sid]
     options = await client.get("/api/web/v1/supply/options")
-    assert "statistical_bulletin" in options.json()["org_doc_types"]
+    assert "org_doc_types" not in options.json()
+    assert options.json()["doc_types"]["research_macro"] == "research"
 
 
 async def test_search_and_pick_over_http(db):
@@ -257,7 +258,9 @@ async def test_demand_rejects_a_deadline_without_timezone():
     from app.interfaces.http.web.supply import RetryIn
 
     with pytest.raises(ValidationError) as error:
-        RetryIn(deadline="2026-11-26T16:00:00", idempotency_key="retry-once")
+        RetryIn.model_validate(
+            {"deadline": "2026-11-26T16:00:00", "idempotency_key": "retry-once"}
+        )
     assert error.value.errors()[0]["type"] == "timezone_aware"
 
 

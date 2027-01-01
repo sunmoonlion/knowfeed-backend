@@ -32,7 +32,6 @@ from app.domain.supply.models import (
     Channel,
     DescriptionKey,
     SupplyError,
-    check_subject,
 )
 from app.domain.supply.prematch import (
     CandidateV1,
@@ -106,7 +105,7 @@ class PreMatch:
         try:
             key = DescriptionKey.from_dict(item.key.model_dump(mode="json"))
             if key.source_query is None:
-                check_subject(key.subject or "", key.doc_type)
+                key.check_target()
         except SupplyError as exc:
             return PrematchAnswerV1(ref=item.ref, status="unavailable", reason=exc.code)
         except ValueError:

@@ -1,7 +1,7 @@
 """knowfeed 用到的那部分词表：knowbase 词表第 2 版（SDD 0049）的副本。
 
 细类 → 大类（按大类要的，展开成它的细类）、定期报告、事项、版本形态、主体编号的几种
-写法与哪类主体能采哪些细类（`collectable`）。锁
+写法。锁
 `contracts/knowbase-vocabulary-lock.json` 钉 knowbase 的 `vocabulary.json`，测试核这里
 与它一致；knowbase 加了细类、事项，这里跟着加。
 """
@@ -90,19 +90,6 @@ SUBJECT_KINDS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("org_credit_code", re.compile(r"^org:[0-9A-HJ-NPQRTUWXY]{18}$")),
     ("org_registered", re.compile(r"^org:kb-[a-z0-9-]{3,48}$")),
 )
-# 哪类主体能按描述采哪些细类（词表的 `collectable`）：机构编号对政策法规、统计数据
-COLLECTABLE_BY_ORG: tuple[str, ...] = (
-    "administrative_regulation",
-    "census",
-    "departmental_rule",
-    "judicial_interpretation",
-    "law",
-    "local_regulation",
-    "normative_document",
-    "policy_interpretation",
-    "statistical_bulletin",
-    "statistical_data",
-)
 
 
 def types_of(doc_type: str) -> tuple[str, ...]:
@@ -122,7 +109,3 @@ def subject_kind(subject: str) -> str | None:
         if pattern.fullmatch(subject or ""):
             return kind
     return None
-
-
-def is_org(subject: str) -> bool:
-    return (subject_kind(subject) or "").startswith("org_")

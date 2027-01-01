@@ -273,10 +273,9 @@ class SubscriptionService:
                 _, allowed = candidates(
                     channels, DescriptionKey(subject, doc_type), Conditions()
                 )
-                watchers = [c for c in allowed if c.kind == "catalog"]
-                if not watchers:
+                if not allowed:
                     raise refused("no_watch_channel", f"nothing can watch {target}")
-                found[target] = watchers[0].id
+                found[target] = allowed[0].id
         elif sub.by == "url":
             for url in sub.urls:
                 channel = await self.catalog.channel_for_host(site_of(url))

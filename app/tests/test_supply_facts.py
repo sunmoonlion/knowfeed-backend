@@ -63,7 +63,7 @@ def wind(**config):
     return channel(
         id="wind",
         name="Wind",
-        kind="provider",
+        kind="catalog",
         plugin="wind-mcp",
         doc_types=("other_text",),
         config=config,
@@ -85,7 +85,9 @@ def test_wind_takes_facts_only_for_mapped_codes():
 
 
 def test_a_report_channel_takes_facts_through_their_report():
-    cninfo = channel(id="cninfo", plugin="cninfo", doc_types=("annual_report",))
+    cninfo = channel(
+        id="cninfo", kind="catalog", plugin="cninfo", doc_types=("annual_report",)
+    )
     assert cninfo.covers(DescriptionKey.from_dict(FACTS))
     quarterly = DescriptionKey.from_dict({**FACTS, "period_end": "2025-03-31"})
     assert not cninfo.covers(quarterly)  # 这条渠道没登记季报

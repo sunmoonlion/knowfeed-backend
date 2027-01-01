@@ -50,7 +50,6 @@ from app.domain.supply.models import (
     Demand,
     DescriptionKey,
     SupplyError,
-    check_subject,
     query_json,
     refused,
 )
@@ -302,14 +301,6 @@ class ChannelCatalog:
                         REASON_SUBJECT_REQUIRED,
                         "a disclosure site/feed/search requires config.subject",
                     )
-                cfg_doc_type = current.config.get("doc_type")
-                doc_types = (
-                    (cfg_doc_type,)
-                    if isinstance(cfg_doc_type, str) and cfg_doc_type
-                    else tuple(dt for dt in current.doc_types if dt != "webpage")
-                )
-                for dt in doc_types:
-                    check_subject(subject, dt)
             changed = replace(
                 current,
                 review="approved",

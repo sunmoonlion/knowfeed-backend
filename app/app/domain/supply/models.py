@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Literal
 
-from app.domain.supply.vocabulary import COLLECTABLE_BY_ORG, subject_kind, types_of
+from app.domain.supply.vocabulary import subject_kind, types_of
 
 # —— 需求 ——
 
@@ -214,6 +214,10 @@ class DescriptionKey:
     source_query: str | None = None
     facts: FactsSpec | None = None
     classification_revision: int | None = None
+
+    def check_target(self) -> None:
+        check_subject(self.subject or "")
+        check_doc_type(self.doc_type)
 
     def as_dict(self) -> dict[str, object]:
         if self.facts is not None:
@@ -452,7 +456,7 @@ def check_demand(
                         "supplier response is text evidence, not a report original",
                     )
             else:
-                check_subject(item.key.subject or "", item.key.doc_type)
+                item.key.check_target()
             if item.key.facts is not None and "table" not in item.readings:
                 # 数在表格读法的事实行里（SDD 0051）：要数却不要表格读法，取回来也查不到
                 raise refused(
@@ -464,18 +468,14 @@ def check_demand(
             raise refused("readings_invalid", "readings are original/text/pages/table")
 
 
-def check_subject(subject: str, doc_type: str) -> None:
-    """主体按 knowbase 词表认（`subject_kinds`）：证券代码，或机构编号。机构编号只配政策
-    法规、统计数据这类（词表 `collectable.org`），上市公司的公告不挂在机构名下。"""
-    kind = subject_kind(subject)
-    if kind is None:
+def check_subject(subject: str) -> None:
+    if subject_kind(subject) is None:
         raise refused("subject_unsupported", "subject is not a known code")
-    if kind.startswith("org_") and not set(types_of(doc_type)) & set(
-        COLLECTABLE_BY_ORG
-    ):
-        raise refused(
-            "subject_type_mismatch", "an org subject goes with policy or statistics"
-        )
+
+
+def check_doc_type(doc_type: str) -> None:
+    if not types_of(doc_type):
+        raise refused("doc_type_unknown", f"not in the vocabulary: {doc_type}")
 
 
 # —— 供给：渠道 ——
@@ -537,6 +537,14 @@ class Channel:
 
         暂停的渠道照样接：作业等着，恢复后接着跑，不让需求因为一时取不到变成缺口。
         配置里写了 `markets`（如互动易只有深市公司）的，主体的市场要在里面。"""
+        if self.kind != "catalog":
+            # 网站、订阅源、站内搜索按网址或主题工作，没有描述目录。
+            return False
+        if (
+            self.plugin in ("cninfo", "cninfo-irm")
+            and subject_kind(key.subject or "") != "cn_security"
+        ):
+            return False
         if key.source_query:
             query = json.loads(key.source_query)
             if query["channel"] != self.id or self.plugin != "wind-mcp":

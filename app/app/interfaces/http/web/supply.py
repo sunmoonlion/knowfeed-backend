@@ -51,7 +51,6 @@ from app.domain.supply.subscription import (
     Subscription,
 )
 from app.domain.supply.vocabulary import (
-    COLLECTABLE_BY_ORG,
     DOC_TYPE_CLASS,
     EDITIONS,
     PERIODIC,
@@ -127,7 +126,6 @@ class OptionsRead(BaseModel):
     periodic: list[str]
     topics: list[str]
     editions: list[str]
-    org_doc_types: list[str]  # 机构编号能配的细类
     max_linked: int
     max_targets: int
     max_urls: int
@@ -143,7 +141,6 @@ async def options(_: WebUser) -> OptionsRead:
         periodic=list(PERIODIC),
         topics=list(TOPICS),
         editions=list(EDITIONS),
-        org_doc_types=list(COLLECTABLE_BY_ORG),
         max_linked=MAX_LINKED,
         max_targets=MAX_TARGETS,
         max_urls=MAX_URLS,

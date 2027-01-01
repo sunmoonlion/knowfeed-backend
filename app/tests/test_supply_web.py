@@ -292,18 +292,19 @@ def test_urls_normalize_and_web_ids_follow_them():
 
 
 def test_subjects_follow_the_knowbase_vocabulary():
-    check_subject("600519.SH", "annual_report")
-    check_subject(ORG, "statistical_bulletin")
-    check_subject("org:kb-stats-bureau", "policy")
-    for subject, doc_type, code in (
-        ("org:not-a-code", "law", "subject_unsupported"),
-        ("600519", "annual_report", "subject_unsupported"),
-        # 机构编号只配政策法规、统计数据
-        (ORG, "annual_report", "subject_type_mismatch"),
-    ):
+    for subject in ("600519.SH", ORG, "org:kb-stats-bureau"):
+        check_subject(subject)
+    for subject in ("org:not-a-code", "600519"):
         with pytest.raises(SupplyError) as caught:
-            check_subject(subject, doc_type)
-        assert caught.value.code == code
+            check_subject(subject)
+        assert caught.value.code == "subject_unsupported"
+    with pytest.raises(SupplyError) as caught:
+        DescriptionKey(ORG, "unknown").check_target()
+    assert caught.value.code == "doc_type_unknown"
+    key = DescriptionKey(ORG, "statistical_bulletin")
+    key.check_target()
+    assert not channel().covers(key)
+    assert not channel(kind="catalog", plugin="cninfo").covers(key)
     # 需求项：描述或网址，两样只给一样
     with pytest.raises(SupplyError) as caught:
         check_demand(
@@ -342,7 +343,8 @@ def test_subscription_and_search_limits():
         ({"ends_on": date(2027, 11, 1)}, "ends_on_invalid"),
         ({"starts_on": date(2026, 10, 1)}, "starts_on_invalid"),
         ({"every_hours": 0}, "every_invalid"),
-        ({"subjects": (ORG,)}, "subject_type_mismatch"),
+        ({"subjects": ("org:bad",)}, "subject_unsupported"),
+        ({"doc_types": ("unknown",)}, "doc_type_unknown"),
         ({"by": "url", "urls": ("ftp://x",)}, "url_invalid"),
         ({"by": "topic", "topic": " "}, "topic_invalid"),
     ):

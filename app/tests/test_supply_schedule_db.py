@@ -433,6 +433,11 @@ async def test_prematch_answers_from_the_catalog_and_the_queue(db):
                 # 互动易登记了但还没放行：这类现在取不到
                 {"ref": "f", "key": {"subject": "000858.SZ", "doc_type": "ir_qa"}},
                 {"ref": "g"},
+                {
+                    "ref": "h",
+                    "key": {"subject": "org:kb-tests", "doc_type": "annual_report"},
+                },
+                {"ref": "i", "key": {"subject": "600519.SH", "doc_type": "unknown"}},
             ]
         }
     )
@@ -450,6 +455,8 @@ async def test_prematch_answers_from_the_catalog_and_the_queue(db):
     )
     assert (answers["f"].status, answers["f"].reason) == ("unavailable", "no_channel")
     assert answers["g"].reason == "item_invalid"
+    assert (answers["h"].status, answers["h"].reason) == ("unavailable", "no_channel")
+    assert answers["i"].reason == "doc_type_unknown"
     # 预切合不建待审网站、不记任何东西
     assert await sql(db, "SELECT count(*) FROM supply_channel WHERE kind = 'web'") == 0
     await desk.catalog.ensure_site("https://www.stats.gov.cn/")

@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import replace
 from datetime import timedelta
 
+import pytest
 from test_durable_delivery_db import db as db
 from test_durable_delivery_db import sql
 from test_supply_catalog_db import REG, Desk
@@ -250,9 +251,12 @@ async def test_rejected_sites_and_unmet_conditions_end_url_items(db):
     assert (items[0].status, items[0].reason) == ("unsatisfiable", "conditions_unmet")
 
 
-async def test_org_subjects_are_accepted_for_policy_and_statistics(db):
+@pytest.mark.parametrize(
+    "doc_type", ["statistical_bulletin", "annual_report", "research_macro"]
+)
+async def test_type_and_subject_do_not_establish_channel_coverage(db, doc_type):
     w = WebWorld(db)
-    key = DescriptionKey(ORG, "statistical_bulletin")
+    key = DescriptionKey(ORG, doc_type)
     w.confirm("conf-org", "alice", key)
     _, items, _ = await w.demands.submit(
         app="knowbench",
@@ -264,11 +268,8 @@ async def test_org_subjects_are_accepted_for_policy_and_statistics(db):
         idempotency_key="idem-org-0001",
         items=[DemandItemIn(key, ("original",), "c1")],
     )
-    # 格式认了；来源目录里还没有统计公报的渠道：进缺口清单
     assert (items[0].status, items[0].reason) == ("unsatisfiable", "no_channel")
-    bad = DescriptionKey(
-        ORG, "annual_report", year(2025).period_start, year(2025).period_end
-    )
+    bad = DescriptionKey("org:bad", "annual_report")
     w.confirm("conf-bad", "alice", bad)
     await refused(
         w.demands.submit(
@@ -282,7 +283,7 @@ async def test_org_subjects_are_accepted_for_policy_and_statistics(db):
             items=[DemandItemIn(bad, ("original",), "c1")],
         ),
         422,
-        "subject_type_mismatch",
+        "subject_unsupported",
     )
 
 

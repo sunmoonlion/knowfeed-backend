@@ -19,8 +19,7 @@ from datetime import date, datetime, timedelta
 from typing import Literal
 
 from app.domain.supply.catalog import site_of
-from app.domain.supply.models import READINGS, check_subject, refused
-from app.domain.supply.vocabulary import DOC_TYPE_CLASS, types_of
+from app.domain.supply.models import READINGS, check_doc_type, check_subject, refused
 
 SubscriptionBy = Literal["description", "url", "topic"]
 SubscriptionStatus = Literal["active", "paused", "expired", "cancelled", "disabled"]
@@ -151,10 +150,9 @@ def check_subscription(
                 "targets_invalid", f"at most {MAX_TARGETS} subject-type pairs"
             )
         for doc_type in doc_types:
-            if doc_type not in DOC_TYPE_CLASS and not types_of(doc_type):
-                raise refused("doc_type_unknown", f"not in the vocabulary: {doc_type}")
-            for subject in subjects:
-                check_subject(subject, doc_type)
+            check_doc_type(doc_type)
+        for subject in subjects:
+            check_subject(subject)
     elif by == "url":
         if not 1 <= len(urls) <= MAX_URLS:
             raise refused("targets_invalid", f"give 1 to {MAX_URLS} URLs")
