@@ -13,6 +13,7 @@ from app.application.errors.exceptions import NotFoundError
 from app.application.supply.fulfilment import visible_materials
 from app.domain.supply.models import UNVERIFIED_DELIVERY, summarize
 from app.infrastructure.messaging.durable_tasks import enqueue_task
+from app.infrastructure.repositories import round_evidence
 
 TOPIC = "knowfeed.supply.notice.v1"
 
@@ -25,7 +26,7 @@ async def _issue(
     stamp: str,
     window: UUID | None = None,
     edition: int | None = None,
-):
+) -> UUID | None:
     # Serialize the notification sequence separately from the jobs. Different jobs
     # can settle different items of the same original demand at the same time.
     await db.execute(
@@ -60,6 +61,7 @@ async def _issue(
             payload={"event": str(event)},
             deduplication_key=f"personal:{event}",
         )
+    return event
 
 
 async def window_closed(db: AsyncSession, window: UUID):
@@ -85,7 +87,12 @@ async def window_closed(db: AsyncSession, window: UUID):
     )
 
 
-async def demand_changed(db: AsyncSession, key: UUID):
+async def demand_changed(db: AsyncSession, key: UUID) -> None:
+    # Concurrent workers may complete different members of the same round.
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key,48))"),
+        dict(key=str(key)),
+    )
     row = (
         await db.execute(
             text("""
@@ -113,7 +120,7 @@ async def demand_changed(db: AsyncSession, key: UUID):
     if row.proposer == "subscription":
         if not row.window_id or row.subscriber != row.owner_subject:
             raise ValueError("Missing subscription origin")
-        await _issue(
+        event = await _issue(
             db,
             "subscription",
             row.subscription_id,
@@ -122,6 +129,8 @@ async def demand_changed(db: AsyncSession, key: UUID):
             row.window_id,
             row.edition,
         )
+        if event and row.edition and all(i.status == "ready" for i in items):
+            await round_evidence.prepare(db, event)
     else:
         await _issue(db, "demand", key, row.owner_subject, stamp)
 

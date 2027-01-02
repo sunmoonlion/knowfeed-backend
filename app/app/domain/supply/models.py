@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Literal
 
+from app.domain.original_evidence import Observation
 from app.domain.supply.vocabulary import subject_kind, types_of
 
 # —— 需求 ——
@@ -593,6 +594,7 @@ class Entry:
     source_query: str | None = None
     publication: str | None = None
     predecessor: str | None = None
+    observation: Observation | None = None
 
     def as_dict(self) -> dict[str, object]:
         """进作业的载荷、订阅的发现记录（订阅每轮已知条目，作业不必再「列」）。"""
@@ -608,6 +610,11 @@ class Entry:
             "announcement_id": self.announcement_id,
             "publication": self.publication,
             "predecessor": self.predecessor,
+            **(
+                {"observation": self.observation.model_dump(mode="json")}
+                if self.observation
+                else {}
+            ),
             "doc_type": self.doc_type,
             "edition": self.edition,
             "topics": list(self.topics),
@@ -624,6 +631,9 @@ class Entry:
         disclosed = data.get("disclosed_on")
         topics = data.get("topics") or ()
         return Entry(
+            observation=Observation.model_validate(data["observation"])
+            if "observation" in data
+            else None,
             source_query=query_json(data.get("source_query")),
             publication=str(data["publication"]) if data.get("publication") else None,
             predecessor=str(data["predecessor"]) if data.get("predecessor") else None,

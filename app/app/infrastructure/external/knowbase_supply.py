@@ -39,6 +39,8 @@ from app.domain.processing_order import (
     ProcessingProgress,
     PublicOriginalRead,
     ReferencesRead,
+    RoundAcceptance,
+    RoundDelivery,
     SourceReturn,
 )
 from app.domain.supply.models import SupplyError
@@ -288,6 +290,18 @@ class HttpKnowbase:
     async def copy_receipt(self, operation: UUID) -> CopyReceipt | None:
         body = await self._send("GET", f"/supply-checks/{operation}")
         return CopyReceipt.model_validate(body) if body is not None else None
+
+    async def send_round(self, proof: RoundDelivery) -> RoundAcceptance:
+        body = await self._send(
+            "POST",
+            f"/supply-checks/rounds/{proof.event}",
+            json_body=proof.model_dump(mode="json"),
+        )
+        return RoundAcceptance.model_validate(body)
+
+    async def round_receipt(self, event: UUID) -> RoundAcceptance | None:
+        body = await self._send("GET", f"/supply-checks/rounds/{event}")
+        return RoundAcceptance.model_validate(body) if body is not None else None
 
     async def source_returns(self, after: int, limit: int) -> list[SourceReturn]:
         try:

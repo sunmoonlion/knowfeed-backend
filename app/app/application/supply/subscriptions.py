@@ -572,38 +572,53 @@ class SubscriptionService:
         pairs = [(cid, target) for target, cid in sub.channels.items()]
         used = await self.repo.taken_since(sub, month_start(now))
         room = max(0, sub.monthly_cap - used)
-        takes: list[tuple[str, str, dict[str, object], str]] = []
-        chosen: list[tuple[str, dict[str, object], str]] = []
+        takes: list[tuple[str, str, dict[str, object], str, str | None]] = []
         for target, entry in await self.repo.backlog(sub):
             doc_id = str(entry.get("found_id") or entry["channel_doc_id"])
             if sub.skip_backlog:
-                takes.append((target, "skipped", entry, doc_id))
+                takes.append((target, "skipped", entry, doc_id, None))
             elif room > 0:
-                takes.append((target, "taken", entry, doc_id))
-                chosen.append((target, entry, doc_id))
+                takes.append((target, "taken", entry, doc_id, self.new_id()))
                 room -= 1
-        found = over = 0
+        # Several watched targets can report one discovery. Its local number
+        # identifies a member only within its channel, just as in the take ledger.
+        fresh: dict[
+            tuple[str, str], tuple[str, dict[str, object], date | None, datetime]
+        ] = {}
+        conflicts: set[tuple[str, str]] = set()
+        for row in await self.repo.fresh(sub, pairs):
+            target, entry, disclosed, _ = row
+            identity = (
+                str(entry["channel_id"]),
+                str(entry.get("found_id") or entry["channel_doc_id"]),
+            )
+            prior = fresh.setdefault(identity, row)
+            if prior[1:3] != (entry, disclosed):
+                conflicts.add(identity)
+        found, over = len(conflicts), 0
         backlog_left = MAX_BACKLOG
-        for target, entry, disclosed, found_at in await self.repo.fresh(sub, pairs):
-            doc_id = str(entry.get("found_id") or entry["channel_doc_id"])
+        for identity, (target, entry, disclosed, found_at) in fresh.items():
+            if identity in conflicts:
+                continue
+            doc_id = identity[1]
             day = disclosed or (
                 None if entry.get("baseline") else found_at.astimezone(BEIJING).date()
             )
             if day is None or day < sub.starts_on:
                 # 新加入的只收起始日之后的（栏目页第一次看到的旧链接不算新的）
-                takes.append((target, "skipped", entry, doc_id))
+                takes.append((target, "skipped", entry, doc_id, None))
                 continue
             found += 1
             if room > 0:
-                takes.append((target, "taken", entry, doc_id))
-                chosen.append((target, entry, doc_id))
+                takes.append((target, "taken", entry, doc_id, self.new_id()))
                 room -= 1
             elif backlog_left > 0:
-                takes.append((target, "over_cap", entry, doc_id))
+                takes.append((target, "over_cap", entry, doc_id, None))
                 over += 1
                 backlog_left -= 1
             else:
-                takes.append((target, "skipped", entry, doc_id))
+                takes.append((target, "skipped", entry, doc_id, None))
+        chosen = [(member, e, d) for _, _, e, d, member in takes if member]
         if chosen:
             consent = await self._consent_state(sub, today)
             if consent == "expired":
@@ -613,22 +628,17 @@ class SubscriptionService:
                 # 这一轮跑的中途本人撤了范围同意：不生成需求单（二审第 8 条）
                 await self._end(sub, "disabled", "consent_withdrawn")
                 return "ended"
-        demand = self._demand(sub, round_, chosen, channels, now) if chosen else None
-        item_of = (
-            {
-                doc_id: item.id
-                for (_, _, doc_id), item in zip(chosen, demand[1], strict=True)
-            }
-            if demand
-            else {}
-        )
+        demand = self._demand(sub, round_, chosen, now) if chosen else None
         return await self.repo.finish_round(
             sub,
-            replace(round_, found=found, taken=len(chosen), over_cap=over),
-            [
-                (t, st, e, d, item_of.get(d) if st == "taken" else None)
-                for t, st, e, d in takes
-            ],
+            replace(
+                round_,
+                found=found,
+                taken=len(chosen),
+                over_cap=over,
+                note="discovery_conflict" if conflicts else round_.note,
+            ),
+            takes,
             demand,
             next_check_at=now + step,
             at=now,
@@ -640,7 +650,6 @@ class SubscriptionService:
         sub: Subscription,
         round_: Round,
         chosen: list[tuple[str, dict[str, object], str]],
-        channels: dict[str, Channel],
         now: datetime,
     ) -> tuple[Demand, list[DemandItem], list[Job], dict[str, str]]:
         """这一轮要取的生成一张需求单（提出方「订阅」、凭范围同意，第 ③ 档）；条目已知，
@@ -660,7 +669,7 @@ class SubscriptionService:
         items: list[DemandItem] = []
         jobs: dict[str, Job] = {}
         links: dict[str, str] = {}
-        for n, (_, raw, doc_id) in enumerate(chosen, start=1):
+        for n, (item_id, raw, doc_id) in enumerate(chosen, start=1):
             entry = Entry.from_dict(raw)
             key = _key(sub, raw, entry)
             payload: dict[str, object] = {"entry": entry.as_dict()}
@@ -681,7 +690,6 @@ class SubscriptionService:
                     tier=TIER_SUBSCRIPTION,
                 ),
             )
-            item_id = self.new_id()
             links[item_id] = dedup
             items.append(
                 DemandItem(

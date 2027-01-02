@@ -19,7 +19,12 @@ def origin_for(
 ) -> Origin:
     handoff = handoff_id(job_id, entry.channel_id, entry.channel_doc_id)
     if channel.zone != "disclosure":
-        return Origin(handoff=handoff, kind="response", evidence=job_id)
+        return Origin(
+            handoff=handoff,
+            kind="response",
+            evidence=job_id,
+            observation=entry.observation,
+        )
     periodic = is_periodic(entry.doc_type)
     number = entry.announcement_id
     # A periodic report belongs to the issuer's series. The announcement
@@ -29,6 +34,7 @@ def origin_for(
         handoff=handoff,
         kind="periodic" if periodic else "publication",
         issuer=subject,
+        observation=entry.observation,
         publication=entry.publication or number,
         revision=number,
         evidence=number,
@@ -50,7 +56,7 @@ def verified_notice(origin: Origin, entry: Entry) -> dict[str, object] | None:
     ):
         return None
     return {
-        **origin.model_dump(mode="json", exclude={"handoff"}),
+        **origin.model_dump(mode="json", exclude={"handoff", "observation"}),
         "doc_type": entry.doc_type,
         "edition": entry.edition,
         "published": entry.disclosed_on.isoformat(),

@@ -491,13 +491,15 @@ class SqlSubscriptionRepository:
                         over_cap=round_.over_cap + len(dropped),
                     )
                     demand = (made, items, jobs, links) if items else None
-            for target, status, entry, doc_id, _ in takes:
+            for target, status, entry, doc_id, item_id in takes:
+                member = uuid.UUID(item_id) if status == "taken" and item_id else None
                 await session.execute(
                     insert(SupplySubscriptionTake)
                     .values(
                         subscription_id=row.id,
                         channel_id=str(entry["channel_id"]),
                         channel_doc_id=doc_id[:200],
+                        member=member,
                         status=status,
                         entry=entry,
                         target=target,
@@ -513,6 +515,9 @@ class SqlSubscriptionRepository:
                         set_={
                             "status": status,
                             "round_id": uuid.UUID(round_.id),
+                            "member": member,
+                            "entry": entry,
+                            "target": target,
                             "at": at,
                         },
                     )

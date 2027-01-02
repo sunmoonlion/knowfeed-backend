@@ -488,6 +488,11 @@ class SupplySubscriptionTake(Base):
 
     __tablename__ = "supply_subscription_take"
 
+    member: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("supply_demand_item.id", deferrable=True, initially="DEFERRED"),
+        unique=True,
+    )
+
     subscription_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("supply_subscription.id"), primary_key=True
     )

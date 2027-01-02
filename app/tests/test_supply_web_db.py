@@ -17,6 +17,7 @@ from test_supply_db import (
     FakeCatalog,
     FakeKnowbase,
     World,
+    material_no,
     only_material,
     ready_kinds,
     refused,
@@ -48,7 +49,7 @@ class StableKnowbase(FakeKnowbase):
         row = await super().deliver_public(**kw)
         key = (kw["channel"], kw["channel_doc_id"])
         created = key not in self.materials
-        self.materials.setdefault(key, f"m-{len(self.materials) + 1}")
+        self.materials.setdefault(key, material_no(len(self.materials) + 1))
         return row.model_copy(
             update={"material_id": self.materials[key], "created": created}
         )
@@ -321,7 +322,7 @@ async def test_review_1_a_redelivered_version_reports_what_was_really_done(db):
     w = WebWorld(db)
     _, items = await submit(w, "alice", KEY)
     assert await w.runner.run(await job_of(db, items[0].id)) == "done"
-    w.knowbase.ready["m-1"] = {"pages"}
+    w.knowbase.ready[material_no(1)] = {"pages"}
     working_words = w.runner.pdf_words
 
     class UnreadableWords:
