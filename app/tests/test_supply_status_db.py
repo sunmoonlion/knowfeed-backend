@@ -361,13 +361,24 @@ async def test_renewal_after_listing_prevents_object_deletion(db):
     [original] = await repo.due_originals(w.clock.now, 1)
     [key] = w.objects.data
     content = w.objects.data[key]
+    renewed = w.clock.now + timedelta(days=30)
     await w.repo.mark_delivered(
         original,
         w.clock.now,
-        w.clock.now + timedelta(days=30),
+        renewed,
         restore=lambda key: w.objects.put(key, content, "application/pdf"),
     )
     assert not await repo.purge_if_due(original, w.clock.now, w.objects)
+    assert (
+        await sql(
+            db,
+            "SELECT purge_after FROM supply_original WHERE id=:id AND purged_at IS NULL "
+            "AND retirement IS NULL AND object_key=:key",
+            id=original,
+            key=key,
+        )
+        == renewed
+    )
     assert w.objects.data[key] == content
 
 
